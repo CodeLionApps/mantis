@@ -6,23 +6,25 @@
 // Private UIKit/IOKit API (touch synthesis) must never reach the App Store: App Store binaries are device builds, and a
 // device build with MANTIS_E2E=1 (e.g. the variable leaked into a release job) fails to compile instead.
 //
-// Passive until a runner listens: dials ws://localhost:<port> (simulators share the Mac's localhost; port: launch
-// argument -mantisPort N, default 9123), retries every 2 s. Own socket, independent of the JS thread. All view work on
-// the main thread. Coordinates are points (= JS units).
+// Simulator: passive until a runner listens: dials ws://localhost:<port> (simulators share the Mac's localhost; port:
+// launch argument -mantisPort N, default 9123), retries every 2 s.
+// Physical device: its localhost is the phone, and dialing the Mac needs the user's Local Network consent. So the agent
+// listens on the phone's loopback instead and the runner dials it over USB (usbmuxd, src/runner/usbmux.js). The JS
+// agent still dials ws://localhost:<port>, now this listener, and the agent relays its socket to the runner's JS leg.
+// Own socket, independent of the JS thread. All view work on the main thread. Coordinates are points (= JS units).
 #import <TargetConditionals.h>
 // mantis.podspec always defines exactly one MANTIS_E2E_<value>: unset gives MANTIS_E2E_, so any other value (true,
 // yes, "1 ") is a typo that would silently build without the agent
 #if !defined(MANTIS_E2E_) && !defined(MANTIS_E2E_0) && !defined(MANTIS_E2E_1)
 #error "MANTIS_E2E must be 1 (agent) or 0/unset (no agent)"
 #endif
-#if defined(MANTIS_E2E_1) && !TARGET_OS_SIMULATOR
-#error "MANTIS_E2E=1 in a device build: the Mantis agent is for simulator E2E builds only and must never ship"
-#endif
-#if defined(MANTIS_E2E_1) && TARGET_OS_SIMULATOR
+// SPIKE: device builds allowed (physical-device spike only, never merge)
+#if defined(MANTIS_E2E_1)
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <mach/mach_time.h>
+#import <Network/Network.h>
 
 static UITouch *_touch; // synthesized finger between Began and Ended/Cancelled; nil = no gesture in progress
 static NSUInteger _gestureId; // bumped by every gesture, so callbacks of an earlier one can tell they're stale
@@ -71,35 +73,53 @@ static NSException *MantisError(NSString *reason) {
 }
 
 @implementation MantisAgent {
-  NSURLSessionWebSocketTask *_ws;
+  NSURLSessionWebSocketTask *_ws; // simulator: the socket to the runner
+  nw_listener_t _listener;        // device: the runner's legs and the JS agent connect here
+  nw_connection_t _native, _runnerJs, _js; // runner's native leg, runner's JS leg, the JS agent
+  NSData *_jsHello;               // the JS agent's hello, replayed to a runner JS leg that attaches after it
 }
 
 static MantisAgent *shared;
+
+// launch arguments only (-mantisPort N -mantisToken T), not values the app may have persisted under the same keys
+static NSDictionary *launchArgs(void) {
+  return [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain];
+}
+static NSInteger mantisPort(void) { return [launchArgs()[@"mantisPort"] integerValue] ?: 9123; }
+static id mantisToken(void) {
+  id t = launchArgs()[@"mantisToken"];
+  return [t isKindOfClass:NSString.class] ? t : NSNull.null;
+}
 
 + (void)load {
   // app extensions and logic test bundles load this binary too (use_frameworks!): no UIApplication there
   if (![NSBundle.mainBundle.bundlePath hasSuffix:@".app"]) return;
   dispatch_async(dispatch_get_main_queue(), ^{
     shared = [MantisAgent new];
+#if TARGET_OS_SIMULATOR
     [shared connect];
+#else
+    [shared listen];
+#endif
   });
 }
 
+- (NSDictionary *)hello {
+  // v: src/runner PROTOCOL; token: proves to the runner that it launched this app (simulators share localhost)
+  return @{@"method": @"Agent.hello", @"params": @{@"role": @"native", @"platform": @"ios", @"v": @1, @"token": mantisToken()}};
+}
+
 - (void)connect {
-  // launch arguments only (-mantisPort N -mantisToken T), not values the app may have persisted under the same keys
-  NSDictionary *args = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain];
-  NSInteger port = [args[@"mantisPort"] integerValue] ?: 9123;
-  id token = [args[@"mantisToken"] isKindOfClass:NSString.class] ? args[@"mantisToken"] : NSNull.null;
-  NSString *url = [NSString stringWithFormat:@"ws://localhost:%ld/?role=native", (long)port];
+  NSString *url = [NSString stringWithFormat:@"ws://localhost:%ld/?role=native", (long)mantisPort()];
   _ws = [NSURLSession.sharedSession webSocketTaskWithURL:[NSURL URLWithString:url]];
   [_ws resume];
-  // v: src/runner PROTOCOL; token: proves to the runner that it launched this app (simulators share localhost)
-  [self send:@{@"method": @"Agent.hello", @"params": @{@"role": @"native", @"platform": @"ios", @"v": @1, @"token": token}}];
+  [self send:self.hello];
   [self receive];
 }
 
 - (void)send:(NSDictionary *)msg {
   NSData *d = [NSJSONSerialization dataWithJSONObject:msg options:0 error:nil];
+  if (_native) return [self write:d to:_native];
   [_ws sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]]
  completionHandler:^(NSError *e) {}];
 }
@@ -116,36 +136,124 @@ static MantisAgent *shared;
       });
       return;
     }
-    // validate before use: a binary / non-JSON / id-less frame has nothing to answer
-    id msg = m.type == NSURLSessionWebSocketMessageTypeString
-      ? [NSJSONSerialization JSONObjectWithData:[m.string dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
-    id mid = [msg isKindOfClass:NSDictionary.class] ? msg[@"id"] : nil;
-    if (![mid isKindOfClass:NSNumber.class]) {
-      NSLog(@"[Mantis] ignoring a frame that is not an RPC request");
-      [self receive];
-      return;
-    }
-    id method = msg[@"method"], params = msg[@"params"];
-    dispatch_async(dispatch_get_main_queue(), ^{
-      // exactly one reply per request, whatever path (sync, async callback, exception) gets there first
-      __block BOOL replied = NO;
-      void (^done)(id) = ^(id result) {
-        if (replied) return;
-        replied = YES;
-        NSDictionary *out = [result isKindOfClass:NSException.class]
-          ? @{@"id": mid, @"error": @{@"message": [NSString stringWithFormat:@"%@: %@", [result name], [result reason]]}}
-          : @{@"id": mid, @"result": result ?: NSNull.null};
-        if (![NSJSONSerialization isValidJSONObject:out]) // NaN / inf would make NSJSONSerialization throw
-          out = @{@"id": mid, @"error": @{@"message": [NSString stringWithFormat:@"%@: result not JSON-serializable", method]}};
-        [self send:out];
-      };
-      MantisGuard(done, ^{
-        if (![method isKindOfClass:NSString.class]) [NSException raise:@"MantisAgent" format:@"no method"];
-        [self handle:method params:[params isKindOfClass:NSDictionary.class] ? params : @{} done:done];
-      });
-    });
+    if (m.type == NSURLSessionWebSocketMessageTypeString) [self request:[m.string dataUsingEncoding:NSUTF8StringEncoding]];
     [self receive];
   }];
+}
+
+// Device only. A development-signed build (get-task-allow, which App Store / TestFlight / Ad Hoc builds never have)
+// is the second gate after MANTIS_E2E=1: a listener on the phone must never ship.
+static BOOL developmentSigned(void) {
+  NSString *path = [NSBundle.mainBundle pathForResource:@"embedded" ofType:@"mobileprovision"];
+  // the profile is a CMS envelope around a plain XML plist
+  NSString *p = path ? [NSString stringWithContentsOfFile:path encoding:NSISOLatin1StringEncoding error:nil] : nil;
+  return p && [p rangeOfString:@"<key>get-task-allow</key>\\s*<true/>" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+// Device: WebSocket server on 127.0.0.1 only (usbmuxd delivers the runner's connections there; nothing off the phone
+// reaches it, and loopback needs no Local Network consent).
+- (void)listen {
+  if (!developmentSigned()) return NSLog(@"[Mantis] not a development-signed build: agent disabled");
+  if (mantisToken() == NSNull.null) return NSLog(@"[Mantis] no -mantisToken launch argument: agent disabled");
+  nw_parameters_t params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+  nw_protocol_stack_prepend_application_protocol(nw_parameters_copy_default_protocol_stack(params), nw_ws_create_options(nw_ws_version_13));
+  nw_parameters_set_local_endpoint(params, nw_endpoint_create_host("127.0.0.1", [NSString stringWithFormat:@"%ld", (long)mantisPort()].UTF8String));
+  nw_parameters_set_reuse_local_address(params, true);
+  _listener = nw_listener_create(params);
+  nw_listener_set_queue(_listener, dispatch_get_main_queue());
+  nw_listener_set_new_connection_handler(_listener, ^(nw_connection_t c) {
+    nw_connection_set_queue(c, dispatch_get_main_queue());
+    nw_connection_set_state_changed_handler(c, ^(nw_connection_state_t s, nw_error_t e) {
+      if (s == nw_connection_state_failed || s == nw_connection_state_cancelled) [self dropped:c];
+    });
+    nw_connection_start(c);
+    [self read:c];
+  });
+  nw_listener_set_state_changed_handler(_listener, ^(nw_listener_state_t s, nw_error_t e) {
+    if (s == nw_listener_state_failed) NSLog(@"[Mantis] listener on port %ld failed: %@", (long)mantisPort(), e);
+  });
+  nw_listener_start(_listener);
+}
+
+- (void)read:(nw_connection_t)c {
+  nw_connection_receive_message(c, ^(dispatch_data_t content, nw_content_context_t ctx, bool complete, nw_error_t err) {
+    nw_protocol_metadata_t md = ctx ? nw_content_context_copy_protocol_metadata(ctx, nw_protocol_copy_ws_definition()) : nil;
+    if (err || !content || (md && nw_ws_metadata_get_opcode(md) == nw_ws_opcode_close)) return nw_connection_cancel(c);
+    [self frame:(NSData *)content from:c];
+    [self read:c];
+  });
+}
+
+- (void)write:(NSData *)d to:(nw_connection_t)c {
+  nw_content_context_t ctx = nw_content_context_create("mantis");
+  nw_content_context_set_metadata_for_protocol(ctx, nw_ws_create_metadata(nw_ws_opcode_text));
+  dispatch_data_t data = dispatch_data_create(d.bytes, d.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  nw_connection_send(c, data, ctx, true, ^(nw_error_t e) {});
+}
+
+// A connection says what it is in its first frame: the runner's Runner.attach {role, token} or the JS agent's hello.
+// Both carry the token from this launch, so another app on the phone (it can reach loopback too) can't take a leg.
+- (void)frame:(NSData *)d from:(nw_connection_t)c {
+  if (c == _native) return [self request:d];
+  if (c == _runnerJs) return _js ? [self write:d to:_js] : nil;
+  if (c == _js) return _runnerJs ? [self write:d to:_runnerJs] : nil; // events before the runner attached: dropped
+  id msg = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  NSDictionary *p = [msg isKindOfClass:NSDictionary.class] && [msg[@"params"] isKindOfClass:NSDictionary.class] ? msg[@"params"] : nil;
+  if (![p[@"token"] isEqual:mantisToken()]) return nw_connection_cancel(c);
+  if ([msg[@"method"] isEqual:@"Runner.attach"] && [p[@"role"] isEqual:@"native"]) {
+    if (_native) nw_connection_cancel(_native);
+    _native = c;
+    [self send:self.hello];
+  } else if ([msg[@"method"] isEqual:@"Runner.attach"] && [p[@"role"] isEqual:@"js"]) {
+    if (_runnerJs) nw_connection_cancel(_runnerJs);
+    _runnerJs = c;
+    if (_jsHello) [self write:_jsHello to:c];
+  } else if ([msg[@"method"] isEqual:@"Agent.hello"] && [p[@"role"] isEqual:@"js"]) {
+    if (_js) nw_connection_cancel(_js);
+    _js = c;
+    _jsHello = d;
+    if (_runnerJs) [self write:d to:_runnerJs];
+  } else {
+    nw_connection_cancel(c);
+  }
+}
+
+- (void)dropped:(nw_connection_t)c {
+  if (c == _native) _native = nil;
+  if (c == _runnerJs) _runnerJs = nil;
+  if (c == _js) {
+    // the JS context is gone (reload): drop the runner's JS leg too, so it sees the disconnect and redials
+    _js = nil;
+    _jsHello = nil;
+    if (_runnerJs) nw_connection_cancel(_runnerJs);
+  }
+}
+
+// One RPC request from the runner (either transport); exactly one reply.
+- (void)request:(NSData *)d {
+  // validate before use: a binary / non-JSON / id-less frame has nothing to answer
+  id msg = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  id mid = [msg isKindOfClass:NSDictionary.class] ? msg[@"id"] : nil;
+  if (![mid isKindOfClass:NSNumber.class]) return NSLog(@"[Mantis] ignoring a frame that is not an RPC request");
+  id method = msg[@"method"], params = msg[@"params"];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    // exactly one reply per request, whatever path (sync, async callback, exception) gets there first
+    __block BOOL replied = NO;
+    void (^done)(id) = ^(id result) {
+      if (replied) return;
+      replied = YES;
+      NSDictionary *out = [result isKindOfClass:NSException.class]
+        ? @{@"id": mid, @"error": @{@"message": [NSString stringWithFormat:@"%@: %@", [result name], [result reason]]}}
+        : @{@"id": mid, @"result": result ?: NSNull.null};
+      if (![NSJSONSerialization isValidJSONObject:out]) // NaN / inf would make NSJSONSerialization throw
+        out = @{@"id": mid, @"error": @{@"message": [NSString stringWithFormat:@"%@: result not JSON-serializable", method]}};
+      [self send:out];
+    };
+    MantisGuard(done, ^{
+      if (![method isKindOfClass:NSString.class]) [NSException raise:@"MantisAgent" format:@"no method"];
+      [self handle:method params:[params isKindOfClass:NSDictionary.class] ? params : @{} done:done];
+    });
+  });
 }
 
 // All visible windows of this process, topmost first. RN Modal = a presented view controller in the same window;

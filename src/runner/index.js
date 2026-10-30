@@ -3,7 +3,8 @@
 // launch args); Mantis does the actions and assertions instead of element()/expect(). See README.md.
 const { randomUUID } = require("node:crypto");
 const { performance } = require("node:perf_hooks");
-const { WebSocketServer } = require("ws");
+const { WebSocket, WebSocketServer } = require("ws");
+const usbmux = require("./usbmux");
 
 // Host port. iOS agents dial it directly (launch arg mantisPort, which src/detox adds); Android agents always dial
 // 9123 on the device and adb reverse maps that to this port (see src/device). One port per Jest worker, so parallel
@@ -191,8 +192,10 @@ class Peer {
 }
 
 class App {
-  constructor(port = PORT, platform = "android") {
+  /** usb: hardware UDID of a physical iPhone; its agents listen on the phone and the runner dials them (usbmuxd). */
+  constructor(port = PORT, platform = "android", { usb } = {}) {
     this.port = port;
+    this.usb = usb;
     this.token = randomUUID();
     this.js = new Peer("js", platform, this.token);
     this.native = new Peer("native", platform, this.token);
@@ -206,12 +209,16 @@ class App {
     };
   }
 
-  /** iOS launch args the agents need: simulators share the Mac's localhost, so this runner's port and token. */
+  /**
+   * iOS launch args the agents need: simulators share the Mac's localhost, so this runner's port and token. A physical
+   * iPhone listens on that port, and the token is what it accepts the runner's connections with.
+   */
   get launchArgs() {
     return { mantisPort: this.port, mantisToken: this.token };
   }
 
   start() {
+    if (this.usb) return this.dial();
     // loopback only: nothing else on the network may drive the app (Android reaches it through adb reverse)
     this.wss = new WebSocketServer({ host: "127.0.0.1", port: this.port });
     this.wss.on("error", (e) => trace({ event: "server error", message: e.message }));
@@ -230,7 +237,41 @@ class App {
     });
   }
 
+  // Physical iPhone: one usbmux connection per agent ("leg"), each opened with Runner.attach {role, token}; the native
+  // agent answers the native leg itself and relays the JS agent on the JS leg. Redialed whenever it drops (app
+  // relaunched or not started yet), until close().
+  async dial() {
+    this.dialing = new Set();
+    const id = await usbmux.deviceId(this.usb);
+    const leg = async (peer) => {
+      while (this.dialing) {
+        try {
+          const sock = await usbmux.connect(id, this.port);
+          const ws = new WebSocket(`ws://127.0.0.1:${this.port}/`, { createConnection: () => sock });
+          this.dialing?.add(ws);
+          ws.once("open", () =>
+            ws.send(JSON.stringify({ method: "Runner.attach", params: { role: peer.role, token: this.token } })),
+          );
+          peer.attach(ws);
+          await new Promise((r) => ws.once("close", r));
+          this.dialing?.delete(ws);
+        } catch (e) {
+          if (e.result === undefined) trace({ event: "usbmux error", role: peer.role, message: e.message });
+        }
+        // ponytail: fixed 50 ms; a connect to a port nothing listens on is refused locally, it costs ~1 ms
+        await sleep(50);
+      }
+    };
+    leg(this.native);
+    leg(this.js);
+  }
+
   close() {
+    if (this.dialing) {
+      for (const ws of this.dialing) ws.terminate();
+      this.dialing = null;
+      return Promise.resolve();
+    }
     if (!this.wss) return Promise.resolve();
     for (const c of this.wss.clients) c.terminate();
     return new Promise((r) => this.wss.close(r));
@@ -608,8 +649,9 @@ function expect(locator, negate = false) {
  * so tests start once the agents are connected; pass launchArgs: app.launchArgs (iOS: the runner's port and token).
  */
 function setupMantis(target = {}) {
-  const { platform, deviceId } = require("../device").target(target);
-  const app = new App(PORT, platform);
+  const device = require("../device");
+  const { platform, deviceId } = device.target(target);
+  const app = new App(PORT, platform, { usb: device.isIosDevice({ platform, deviceId }) ? deviceId : undefined });
   const before = global.beforeAll ?? global.before;
   const after = global.afterAll ?? global.after;
   if (!before || !after)

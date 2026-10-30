@@ -6,6 +6,7 @@ final class TapLatencyTests: XCTestCase {
   func testCoordinateTapLatency() throws {
     let app = XCUIApplication()
     app.launch()
+    app.buttons["Logowanie"].firstMatch.tap() // SPIKE: the counter is on the login screen now
 
     var t = CACurrentMediaTime()
     let counter = app.buttons["Licznik 0"]

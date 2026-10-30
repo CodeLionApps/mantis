@@ -39,6 +39,10 @@ function target({ platform, deviceId } = {}) {
 }
 const adb = (t, ...args) => run("adb", "-s", t.deviceId, ...args);
 const isIos = (t) => t.platform === "ios";
+// ponytail: by the id's shape. Simulator UDIDs are UUIDs; an iPhone's hardware UDID is 8-16 or 40 hex digits (what
+// usbmuxd knows it by; devicectl's CoreDevice UUID would look like a simulator, so pass the hardware UDID).
+const isIosDevice = (t) =>
+  isIos(t) && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t.deviceId);
 
 let cachedAppId;
 /** App id: opts.appId, else MANTIS_APP_ID, else the Detox app config. */
@@ -119,6 +123,7 @@ async function clearAppData({ permissions, ...opts } = {}) {
     );
     return;
   }
+  if (isIosDevice(t)) throw new Error("Mantis clearAppData: not supported on a physical iPhone yet; reinstall the app");
   const udid = t.deviceId;
   // cfprefsd caches the app's preferences and writes them back, so kill it before deleting (it respawns on demand)
   tryRun("xcrun", "simctl", "terminate", udid, id);
@@ -159,8 +164,14 @@ async function launchApp({ delete: reinstall = false, launchArgs = {}, permissio
   }
   const str = (v) => (typeof v === "string" ? v : JSON.stringify(v));
   if (isIos(t)) {
-    if (permissions) setIosPermissions(t, id, permissions);
     const args = Object.entries(launchArgs).flatMap(([k, v]) => [`-${k}`, str(v)]);
+    if (isIosDevice(t)) {
+      if (permissions) throw new Error("Mantis launchApp: permissions can't be set on a physical iPhone");
+      // `--`: otherwise devicectl parses the app's -key arguments as its own options
+      run("xcrun", "devicectl", "device", "process", "launch", "--device", t.deviceId, "--terminate-existing", id, "--", ...args);
+      return;
+    }
+    if (permissions) setIosPermissions(t, id, permissions);
     run("xcrun", "simctl", "launch", "--terminate-running-process", t.deviceId, id, ...args);
     return;
   }
@@ -171,4 +182,4 @@ async function launchApp({ delete: reinstall = false, launchArgs = {}, permissio
   adb(t, "shell", "am", "start", "-W", "-n", shq(activity), ...extras);
 }
 
-module.exports = { appId, clearAppData, detoxDevice, launchApp, requireDetox, reversePort, target };
+module.exports = { appId, clearAppData, detoxDevice, isIosDevice, launchApp, requireDetox, reversePort, target };

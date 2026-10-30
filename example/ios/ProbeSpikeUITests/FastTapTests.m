@@ -42,6 +42,7 @@
 - (void)testSynthesizedTapLatency {
   XCUIApplication *app = [XCUIApplication new];
   [app launch];
+  [app.buttons[@"Logowanie"].firstMatch tap]; // SPIKE: the counter is on the login screen now
   XCUIElement *counter = app.buttons[@"Licznik 0"];
   XCTAssertTrue([counter waitForExistenceWithTimeout:20]);
   CGRect f = counter.frame;
@@ -64,6 +65,7 @@
 - (void)testFireAndForgetThroughput {
   XCUIApplication *app = [XCUIApplication new];
   [app launch];
+  [app.buttons[@"Logowanie"].firstMatch tap]; // SPIKE: the counter is on the login screen now
   XCUIElement *counter = app.buttons[@"Licznik 0"];
   XCTAssertTrue([counter waitForExistenceWithTimeout:20]);
   CGRect f = counter.frame;
