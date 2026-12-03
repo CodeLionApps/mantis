@@ -347,6 +347,12 @@ function Overlay({ onBack }: { onBack: () => void }) {
       <Button title="Zanikanie" onPress={() => show('fade')} />
       <Button title="Poza ekran" onPress={() => show('away')} />
       <Button title="Wstecz" onPress={onBack} />
+      {/* its label is a nested <Text>: a touch at the centre lands on a virtual span, which has no view of its own */}
+      <Pressable testID="nested-label" accessibilityRole="button" onPress={() => {}} style={styles.button}>
+        <Text style={styles.buttonText}>
+          <Text>Zagnieżdżony</Text>
+        </Text>
+      </Pressable>
       {mode && (
         <Animated.View
           testID="overlay"

@@ -476,9 +476,11 @@ object MantisAgent {
     val win = windowAt(x, y) ?: return JSONObject().put("covered", "no window")
     val root = reactRoot(win) ?: return JSONObject().put("covered", "window ${win.javaClass.simpleName}")
     val rootLoc = IntArray(2).also { root.getLocationOnScreen(it) }
-    val tag = TouchTargetHelper.findTargetTagForTouch(x - rootLoc[0], y - rootLoc[1], root)
-    // a nested <Text> hit returns the virtual span's tag, which has no View: chain = span + the view under the point
-    val view = root.findViewById<View>(tag) ?: leafAt(root, x, y)
+    // holder: the React view the target is in. A nested <Text> hit returns the virtual span's tag, which has no View:
+    // chain = span + the text view holding it (not the topmost view under the point: that may be pointerEvents none)
+    val holder = intArrayOf(root.id)
+    val tag = TouchTargetHelper.findTargetTagForTouch(x - rootLoc[0], y - rootLoc[1], root, holder)
+    val view = root.findViewById<View>(holder[0]) ?: root
     return JSONObject().put("tag", tag).put("class", view.javaClass.simpleName)
       .put("chain", ancestorTags(view).apply { if (view.id != tag) put(tag) })
   }
@@ -507,14 +509,6 @@ object MantisAgent {
     var a: Any? = over
     while (a is View && a !in vUp) { if (screenRect(a).contains(r)) return false; a = a.parent }
     return true
-  }
-
-  private fun leafAt(v: View, x: Float, y: Float): View {
-    if (v is ViewGroup) for (i in v.childCount - 1 downTo 0) {
-      val c = v.getChildAt(i)
-      if (c.isShown && screenRect(c).contains(x.toInt(), y.toInt())) return leafAt(c, x, y)
-    }
-    return v
   }
 
   private fun handle(method: String, p: JSONObject, done: (Any?) -> Unit) {

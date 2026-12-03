@@ -40,6 +40,14 @@ test('snapshot nodes: getByTag, a point tap, a stale tag', async () => {
   await assert.rejects(app.getByTag(button.tag).tap(), { code: 'STALE', tag: button.tag });
 });
 
+test('snapshot: a nested Text label under a mounted pointerEvents none overlay is hit', async () => {
+  await app.getByText('Nakładka').tap();
+  await app.getByText('Zanikanie').tap();
+  await expect(app.getByText('Nakładka: ukryta')).toBeVisible(); // full screen, opacity 0, still mounted
+  const { nodes } = await app.snapshot();
+  assert.equal(nodes.find(n => n.testID === 'nested-label')?.hit, true);
+});
+
 test('keyboard.type into the focused field, a key event per character; nothing focused: NOT_FOCUSED', async () => {
   await assert.rejects(app.keyboard.type('x', { timeout: 100 }), { code: 'NOT_FOCUSED' });
   await app.getByText('Formularz').tap();
