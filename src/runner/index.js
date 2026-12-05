@@ -1,7 +1,7 @@
 // Mantis runner: a WebSocket server both in-app agents dial into, plus Playwright-style locators with auto-wait.
 // Runs inside Detox's Jest environment: Detox still installs and launches the app (device.launchApp, permissions,
 // launch args); Mantis does the actions and assertions instead of element()/expect(). See README.md.
-const { randomUUID } = require("node:crypto");
+const { createHmac, randomBytes, randomUUID } = require("node:crypto");
 const { EventEmitter } = require("node:events");
 const { performance } = require("node:perf_hooks");
 const { WebSocket, WebSocketServer } = require("ws");
@@ -90,6 +90,12 @@ const trace = (row) =>
     JSON.stringify({ t: +performance.now().toFixed(1), ...row }) + "\n",
   );
 
+const WRONG = "wrong token: launched by another runner; launch with this runner's launchArgs (app.launchArgs)";
+const WRONG_TOKEN = 4001; // close code of an Android agent that didn't take the runner's proof
+// Proof of the token without sending it (Android, see Peer.greet): hex HMAC-SHA256 of label:nonce keyed by the token.
+// The label keeps a runner's proof (anyone can ask the runner for one) from passing as an agent's.
+const sign = (token, label, nonce) => createHmac("sha256", token).update(`${label}:${nonce}`).digest("hex");
+
 class Peer {
   constructor(role, platform, token) {
     this.role = role;
@@ -125,6 +131,7 @@ class Peer {
     );
     // agents say hello right after connecting; a socket that doesn't is not one of them
     const helloTimer = setTimeout(() => ws !== this.ws && ws.terminate(), 5000).unref();
+    let challenge = null; // Android: a hello that checked out, until the agent proves the token (Agent.auth)
     ws.on("message", (data) => {
       let msg;
       try {
@@ -132,7 +139,12 @@ class Peer {
       } catch {
         return ws.close(1007, "not JSON");
       }
-      if (msg?.method === "Agent.hello") return this.greet(ws, msg.params || {});
+      if (msg?.method === "Agent.hello") return (challenge = this.greet(ws, msg.params || {}));
+      if (msg?.method === "Agent.auth") {
+        const c = challenge;
+        challenge = null;
+        return c && this.prove(ws, c, msg.params);
+      }
       if (ws !== this.ws) return;
       this.asked = null;
       if (msg.id != null) {
@@ -146,8 +158,10 @@ class Peer {
         this.onEvent?.(msg);
       }
     });
-    ws.on("close", () => {
+    ws.on("close", (code) => {
       clearTimeout(helloTimer);
+      // the agent didn't take this runner's proof: its launch has another token
+      if (challenge && code === WRONG_TOKEN) this.refuse(null, WRONG);
       if (this.ws !== ws) return;
       this.hello = null;
       this.asked = this.stuck = this.lastAlive = null;
@@ -169,22 +183,43 @@ class Peer {
             : p.error
               ? show(p.error)
               : // ...and other runners' apps, or (Android) any other Mantis app on the device, which dials the same port:
-                // agents must echo this runner's token (launch arg mantisToken)
-                p.token !== this.token
-                ? this.platform === "android" && !(Array.isArray(p.features) && p.features.includes("token"))
-                  ? "no token: an app built with an older Mantis version (rebuild it with this one)"
-                  : p.token == null
+                // only this runner's launch may connect. Android: any app on the device can also listen on the port the
+                // agents dial, so the token never travels: the runner proves it knows it (Runner.auth, over the agent's
+                // nonce), then the agent (Agent.auth, over the runner's). iOS: agents echo it (simulators dial the Mac's
+                // localhost; a cabled iPhone's JS agent dials its own native agent's listener).
+                this.platform === "android"
+                ? Array.isArray(p.features) && p.features.includes("auth") && typeof p.nonce === "string"
+                  ? null
+                  : "no token: an app built with an older Mantis version (rebuild it with this one)"
+                : p.token !== this.token
+                  ? p.token == null
                     ? "no token: launch with the runner's launchArgs (app.launchArgs)"
-                    : "wrong token: launched by another runner; launch with this runner's launchArgs (app.launchArgs)"
-                : null;
-    if (why) {
-      // ponytail: the first 5 distinct reasons; a socket redialing every 2 s with the same one adds nothing
-      if (this.refused.size < 5) this.refused.add(why.slice(0, 200));
-      this.held = null;
-      trace({ event: "hello rejected", role: this.role, why });
-      // a close reason is at most 123 bytes
-      return ws.close(1008, why.replace(/[^\x20-\x7e]/g, "?").slice(0, 120));
-    }
+                    : WRONG
+                  : null;
+    if (why) return this.refuse(ws, why);
+    if (this.platform !== "android") return this.accept(ws, p);
+    const nonce = randomBytes(16).toString("hex");
+    ws.send(JSON.stringify({ method: "Runner.auth", params: { nonce, proof: sign(this.token, "runner", p.nonce) } }));
+    return { hello: p, nonce };
+  }
+
+  // Android: the agent's proof over this runner's nonce. ponytail: a plain compare; each nonce is used once, so timing
+  // tells nothing about the next one
+  prove(ws, { hello, nonce }, p) {
+    if (p?.proof !== sign(this.token, "agent", nonce)) return this.refuse(ws, WRONG);
+    this.accept(ws, hello);
+  }
+
+  refuse(ws, why) {
+    // ponytail: the first 5 distinct reasons; a socket redialing every 2 s with the same one adds nothing
+    if (this.refused.size < 5) this.refused.add(why.slice(0, 200));
+    this.held = null;
+    trace({ event: "hello rejected", role: this.role, why });
+    // a close reason is at most 123 bytes
+    ws?.close(1008, why.replace(/[^\x20-\x7e]/g, "?").slice(0, 120));
+  }
+
+  accept(ws, p) {
     if (this.ws !== ws) this.failPending("agent reconnected");
     this.ws = ws;
     this.asked = this.stuck = this.lastAlive = null;

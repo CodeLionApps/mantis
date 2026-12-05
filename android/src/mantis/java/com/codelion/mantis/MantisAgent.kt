@@ -20,6 +20,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import android.util.TypedValue
 import android.view.PixelCopy
 import android.view.SurfaceView
@@ -59,8 +60,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import javax.net.SocketFactory
 
 /**
@@ -68,8 +73,11 @@ import javax.net.SocketFactory
  * MantisInitProvider. The app must allow cleartext traffic to localhost (network security config) in that build.
  *
  * Passive until a runner listens on the host: dials ws://localhost:9123 (adb reverse) and retries every 2 s. Starts
- * dialing once the first activity is created: the hello carries the runner's token from that activity's intent (every
- * Mantis app on the device dials the same port, the runner accepts only its own launch).
+ * dialing once the first activity is created, and only if its intent carries the runner's token (launch arg
+ * mantisToken). The token never travels: any app on the device can listen on 9123, so the runner first proves it knows
+ * it (Runner.auth), and only then does the agent prove it too (Agent.auth; every Mantis app on the device dials the same
+ * port, the runner accepts only its own launch) and serve calls.
+ * Off on a physical device unless built with MANTIS_DEVICE=1 (see build.gradle).
  * Own socket, independent of the JS thread, so measuring / hit-testing / input work while JS is busy.
  * All view work on the main thread. Agent.alive is answered on the socket's own thread: how long the main thread hasn't
  * run (a crash dialog, an ANR, a deadlock), which the runner can't learn from an RPC that main never runs. Coordinates exchanged with the runner are dp (= JS units).
@@ -97,7 +105,7 @@ object MantisAgent {
   private var started = 0 // activities of the app started (visible), resumed or not
   private var ws: WebSocket? = null
 
-  /** The runner's token (launch arg mantisToken): null until the first activity is created, "" if it had none. */
+  /** The runner's token (launch arg mantisToken): null until the first activity is created, "" if it had none or the agent is off. */
   @Volatile var token: String? = null
     private set
 
@@ -107,8 +115,31 @@ object MantisAgent {
     a.intent?.getBundleExtra("launchArgs")?.getString("mantisToken") ?: a.intent?.getStringExtra("mantisToken") ?: ""
   } catch (e: Exception) { "" } // extras that don't unparcel (BadParcelableException)
 
+  /** Hex HMAC-SHA256 of label:nonce keyed by the token: proves the token without sending it (src/runner sign). */
+  fun sign(label: String, nonce: String): String {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(token!!.toByteArray(), "HmacSHA256"))
+    return hex(mac.doFinal("$label:$nonce".toByteArray()))
+  }
+
+  private val random = SecureRandom()
+  fun nonce(): String = hex(ByteArray(16).also { random.nextBytes(it) })
+  private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+
+  /**
+   * The Android Emulator, by its virtual board (ro.hardware: ranchu; goldfish before emulator 2.0). A physical device
+   * (or another emulator: Genymotion, Cuttlefish) needs MANTIS_DEVICE=1 at build time: an E2E build installed on a phone
+   * by mistake stays inert.
+   */
+  private val allowed get() = BuildConfig.MANTIS_DEVICE || Build.HARDWARE == "ranchu" || Build.HARDWARE == "goldfish"
+
   @JvmStatic
   fun install(application: Application) {
+    if (!allowed) {
+      token = "" // the JS agent reads it (Mantis.token): no token, no dialing
+      Log.w("Mantis", "agent off: ${Build.HARDWARE} is not the Android Emulator and the build has no MANTIS_DEVICE=1")
+      return
+    }
     app = application
     // the JS agent's socket is RN's WebSocket: same fix. Installed before Application.onCreate (MantisInitProvider), so
     // an app that sets its own custom builder replaces this one and only loses TCP_NODELAY. ponytail: RN has no getter
@@ -121,7 +152,8 @@ object MantisAgent {
       override fun onActivityCreated(a: Activity, b: Bundle?) {
         if (token == null) {
           token = tokenOf(a)
-          connect()
+          // launched by hand or by anything but a runner: nothing to prove to a listener, so dial nothing
+          if (token != "") connect() else Log.i("Mantis", "no mantisToken launch arg: agent off")
         }
       }
       override fun onActivityStarted(a: Activity) { started++ }
@@ -133,17 +165,31 @@ object MantisAgent {
 
   private fun connect() {
     ws = client.newWebSocket(Request.Builder().url(URL).build(), object : WebSocketListener() {
+      val nonce = nonce()
+      var authed = false // the listener proved it knows the token: a runner that launched this app. Reader thread only
       override fun onOpen(webSocket: WebSocket, response: Response) {
         // v: src/runner PROTOCOL
         webSocket.send(JSONObject().put("method", "Agent.hello")
-          .put("params", JSONObject().put("role", "native").put("platform", "android").put("v", 2)
-            .put("token", token.takeUnless { it.isNullOrEmpty() } ?: JSONObject.NULL)
-            .put("features", JSONArray().put("token").put("alive"))).toString())
+          .put("params", JSONObject().put("role", "native").put("platform", "android").put("v", 2).put("nonce", nonce)
+            .put("features", JSONArray().put("auth").put("alive"))).toString())
       }
       // OkHttp's reader thread: an exception here would restart the socket and fail every RPC in flight, so validate
       // the frame first; a frame without a numeric id has nothing to answer
       override fun onMessage(webSocket: WebSocket, text: String) {
         val msg = try { JSONObject(text) } catch (e: Exception) { return }
+        if (!authed) {
+          // the first frame must be the runner's proof over our nonce; else it's not our runner: serve nothing
+          val p = msg.optJSONObject("params")
+          if (msg.optString("method") != "Runner.auth" || p == null ||
+            !MessageDigest.isEqual(sign("runner", nonce).toByteArray(), p.optString("proof").toByteArray())) {
+            webSocket.close(4001, "wrong token") // src/runner WRONG_TOKEN
+            return
+          }
+          authed = true
+          webSocket.send(JSONObject().put("method", "Agent.auth")
+            .put("params", JSONObject().put("proof", sign("agent", p.optString("nonce")))).toString())
+          return
+        }
         val id = (msg.opt("id") as? Number)?.toInt() ?: return
         val method = msg.optString("method")
         val params = msg.optJSONObject("params") ?: JSONObject()

@@ -605,12 +605,12 @@ const handlers = {
 // Settings) overrides it, since simulators share the Mac's localhost. Android always dials 9123 on the device; the
 // runner maps it to its own port with adb reverse.
 // The token (launch argument mantisToken) proves to the runner that this app was launched by it. Android: the native
-// agent reads it from the first activity's intent, this agent through the Mantis native module; null = no activity
-// yet (JS started early): try again later.
+// agent reads it from the first activity's intent, this agent through the Mantis native module (which also proves it,
+// see connect); null = no activity yet (JS started early): try again later.
 let launchArgs;
 function getLaunchArgs() {
   if (launchArgs) return launchArgs;
-  const a = { port: 9123, token: null, ios: false, error: null };
+  const a = { port: 9123, token: null, ios: false, error: null, native: null };
   try {
     const RN = require("react-native");
     if (RN.Platform.OS === "ios") {
@@ -625,6 +625,7 @@ function getLaunchArgs() {
       const t = m ? m.token() : "";
       if (t == null) return null;
       a.token = t || null;
+      a.native = m;
     }
   } catch (e) {
     a.error = "Mantis launch args: " + e; // reported in hello, instead of a misleading "no token"
@@ -634,39 +635,49 @@ function getLaunchArgs() {
 
 const PROTOCOL = 2; // src/runner PROTOCOL
 let ws = null;
+let authed = false; // the listener is this app's runner: only then does the agent send or serve anything
 let retries = 0;
 const CTX = Math.random().toString(36).slice(2); // JS context identity
 function send(msg) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+  if (ws && ws.readyState === 1 && authed) ws.send(JSON.stringify(msg));
 }
 
 function connect() {
   const args = getLaunchArgs();
   if (!args) return setTimeoutOrig(connect, 2000); // 2 s: see onclose
-  const { port, token, ios } = args;
-  // iOS: only an app a runner launched (its token) dials; the runner refuses a token-less iOS hello anyway. On a phone
-  // opened by hand nothing of ours listens on loopback, and whatever app binds the port would get the agent.
-  if (ios && !token) return;
+  const { port, token, ios, native } = args;
+  // Only an app a runner launched (its token) dials. Launched by hand, nothing of ours listens on the port, and
+  // whatever app binds it would get the agent.
+  if (!token) return args.error && console.warn("[Mantis] " + args.error);
+  // Android: any app on the device can listen on 9123, so the token never travels: the runner proves it first over our
+  // nonce (Runner.auth), then we prove it over the runner's (Agent.auth). iOS: the hello carries the token (simulators
+  // dial the Mac's localhost; a cabled iPhone's agent dials its own native agent).
+  const nonce = ios ? undefined : native.nonce();
+  authed = false;
   ws = new BaseWebSocket(`ws://localhost:${port}/?role=js`);
   ws.onopen = () => {
     touchSeq = 0; // the runner counts this connection's touches from 0 (App.js.onHello), also when it attaches late
     // react-native is loaded by now (connect runs after the entry module), not when this file is evaluated
     const platform = require("react-native").Platform.OS;
-    send({
-      method: "Agent.hello",
-      params: {
-        role: "js",
-        platform,
-        v: PROTOCOL,
-        token,
-        error: checkInternals() || args.error,
-        ctx: CTX,
-        commitId,
-        // the runner's getByTag / scroll need this agent: tag selector, snapshot horizontal / WebView / secret
-        // token: an agent that sends this runner's token (Android; older ones send none)
-        features: ["driver", "token"],
-      },
-    });
+    ws.send(
+      JSON.stringify({
+        method: "Agent.hello",
+        params: {
+          role: "js",
+          platform,
+          v: PROTOCOL,
+          token: ios ? token : undefined,
+          nonce,
+          error: checkInternals() || args.error,
+          ctx: CTX,
+          commitId,
+          // the runner's getByTag / scroll need this agent: tag selector, snapshot horizontal / WebView / secret
+          // auth: an Android agent that proves the token (older ones send none)
+          features: ["driver", ios ? "token" : "auth"],
+        },
+      }),
+    );
+    authed = ios;
   };
   ws.onmessage = async (e) => {
     let msg;
@@ -676,6 +687,14 @@ function connect() {
       return; // not a runner frame; nothing to answer
     }
     const { id, method, params } = msg || {};
+    if (!authed) {
+      // ponytail: a plain compare; the nonce is fresh per connection, so timing tells nothing about the next one
+      if (method !== "Runner.auth" || !params || params.proof !== native.sign("runner", nonce))
+        return ws.close(4001, "wrong token"); // src/runner WRONG_TOKEN
+      authed = true;
+      ws.send(JSON.stringify({ method: "Agent.auth", params: { proof: native.sign("agent", String(params.nonce)) } }));
+      return;
+    }
     if (id == null) return;
     // a call = the runner accepted our hello; not on open: a runner that refuses us (other platform / token) would
     // otherwise get an immediate reconnect after every refusal, a busy loop

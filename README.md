@@ -98,7 +98,9 @@ Android agent lets any process on the host drive the app through the port. Both 
 - Android: `android/build.gradle` adds the agent sources and the manifest with its `ContentProvider` only with
   `MANTIS_E2E=1`. Without it, the library is an empty `MantisPackage` (autolinking needs one). With it, building an
   app bundle (`.aab`, what Play gets) fails. Any value other than `1`, `0`, empty or unset fails the build (iOS
-  too: `MANTIS_E2E=true` is a compile error, not a build without the agent).
+  too: `MANTIS_E2E=true` is a compile error, not a build without the agent). The agent then runs only on the Android
+  Emulator, unless the build also had `MANTIS_DEVICE=1` (see [Physical Android device](#physical-android-device)): an
+  E2E `.apk` installed on a phone (sideloaded, a leaked artifact) stays inert there.
 - JS: `withMantis` adds the agent only with `MANTIS_E2E=1` at bundle time (other values except `0` throw).
 
 Defence in depth (recommended):
@@ -116,6 +118,7 @@ Defence in depth (recommended):
 | ----------------------- | -------------- | -------------------------------------------------------------------------------------- |
 | `MANTIS_E2E=1`           |                | build time: compile in / bundle the agents                                             |
 | `MANTIS_DEVICE=YES`      | `NO`           | iOS build setting of the mantis pod target, per configuration: allow device builds (Podfile, see [Physical iPhone](#physical-iphone)) |
+| `MANTIS_DEVICE=1`        |                | Android, build time (with `MANTIS_E2E=1`): the agent runs on physical devices too, not only on the Android Emulator ([Physical Android device](#physical-android-device)) |
 | `MANTIS_PORT`            | 9123 (iOS), free port (Android) | first Jest worker's host port; worker N uses `MANTIS_PORT + N - 1` (iOS: launch arg `mantisPort`; Android: `adb reverse`) |
 | `MANTIS_APP_ID`          | from Detox     | package / bundle id; default: Detox app `bundleId`, else read from `binaryPath`        |
 | `MANTIS_EXPECT_TIMEOUT`  | 1000           | grace (ms) for Detox's one-shot `expect`, see below                                     |
@@ -465,18 +468,25 @@ The runner listens on `127.0.0.1` only. Android agents dial 9123 on the device, 
 runner's host port: a free one the OS picks, unless you pass a port or set `MANTIS_PORT` (read `app.port` after
 `start()`). So a Mantis app on another device on the same host, with its own `adb reverse`, can't reach this runner.
 Agents say hello with the
-protocol version; an app built with another Mantis version is refused with an error that says so. Agents must also
-echo the runner's token (launch arg `mantisToken`, which the Detox layer adds; `app.launchArgs` for the Playwright-style
-API): iOS simulators share the Mac's localhost, and every Mantis app on an Android device dials the same 9123. A hello
-without it is refused. When the agents don't connect, `NOT_CONNECTED` lists the distinct reasons hellos were refused
-since the launch: `no token` (launched without `app.launchArgs`; on Android also an app built with an older Mantis),
-`wrong token` (launched by another runner), another protocol version. Any Mantis app on the device can dial in, so a
-reason may come from another app than the one launched. Only the greeted socket of each agent may answer calls or send events, so another Mantis app on the device can't
-take over the runner. Each Jest worker gets its own port, so parallel workers (one device each) work.
+protocol version; an app built with another Mantis version is refused with an error that says so. Only an app launched
+with the runner's token (launch arg `mantisToken`, which the Detox layer adds; `app.launchArgs` for the Playwright-style
+API) connects: iOS simulators share the Mac's localhost, and every Mantis app on an Android device dials the same 9123.
+The agents of an app launched without a token dial nothing. iOS agents echo the token in their hello. Android agents
+never send it: any app on the device can listen on 9123 when no `adb reverse` holds it (the runner stopped, the app
+still running), so each side proves it knows the token without sending it. The agent's hello carries a random nonce;
+the runner answers `Runner.auth` with its own nonce and an HMAC-SHA256 of the agent's nonce keyed by the token; only if
+that checks out does the agent answer `Agent.auth` with an HMAC of the runner's nonce, and serve calls. A listener
+without the token gets a hello with a nonce, and nothing else. When the agents don't connect, `NOT_CONNECTED` lists the
+distinct reasons hellos were refused since the launch: `no token` (iOS: launched without `app.launchArgs`; Android: an
+app built with an older Mantis), `wrong token` (launched by another runner), another protocol version. Any Mantis app
+on the device can dial in, so a reason may come from another app than the one launched. Only the greeted socket of
+each agent may answer calls or send events, so another Mantis app on the device can't take over the runner. Each Jest
+worker gets its own port, so parallel workers (one device each) work.
 
 Android: the native agent reads the token from the intent of the app's first activity (Detox's `launchArgs` bundle,
-or `am start --es mantisToken`), and starts dialing then; the JS agent reads it through the `Mantis` native module (a
-legacy module: needs the New Architecture's TurboModule interop, on by default). A launch that reuses the running
+or `am start --es mantisToken`), and starts dialing then, if there is one; the JS agent reads it, a nonce and its
+proofs through the `Mantis` native module (a legacy module: needs the New Architecture's TurboModule interop, on by
+default; without it the JS agent logs `no Mantis native module` and dials nothing). A launch that reuses the running
 process (Detox `newInstance: false`) keeps the token of the process's first launch. An app that starts React before
 any activity (prewarmed in `Application.onCreate`, headless JS) has no token yet then: its JS agent asks again after
 2 s, so it connects about 2 s later.
@@ -485,10 +495,12 @@ What the channel does not protect against:
 
 - Other processes on the test host. Anything that can reach `127.0.0.1` there can reach the adb server too
   (`127.0.0.1:5037`, no authentication), which already controls the device and can read the token from the launch.
-- Other apps on the device. The agents trust whatever listens on the device's `localhost` port, so an app that binds
-  it could read the UI tree and drive the E2E build. Install `MANTIS_E2E=1` builds only on emulators, simulators and
-  test devices. On a physical iPhone the native agent listens instead, and takes only connections that carry the
-  token of its launch.
+- Other apps on the device, partly. Android: an app that binds the port learns that a Mantis app dials it, and nothing
+  more; without the token it can't drive the E2E build, and other apps can't read the launch intent that carries it.
+  iOS simulator: the agents send the token to whatever listens on the Mac's port (the first point). Physical iPhone:
+  the native agent listens instead, and takes only connections that carry the token of its launch. Still, install
+  `MANTIS_E2E=1` builds only on emulators, simulators and test devices: the agents read the whole UI and inject input.
+- Whoever has adb to the device: it can read the token from the launch (`dumpsys activity`) and drive the app.
 - `MANTIS_TRACE` records RPCs, but typed text only as its length.
 
 ## Without Detox
@@ -518,6 +530,20 @@ test("login", async () => {
 
 With `beforeAll` / `afterAll` (Jest, Vitest globals) or Mocha's `before` / `after`, `setupMantis(target)` does the
 `before` / `after` part. Not without Detox: `launchApp({ delete: true })` (install the app yourself).
+
+## Physical Android device
+
+Over USB as an emulator (`adb reverse`), Detox or not. The agent runs only on the Android Emulator by default (it
+checks `Build.HARDWARE`: `ranchu`, or `goldfish` before emulator 2.0), so an E2E build that ends up on a phone stays
+inert. For a test phone (or another emulator: Genymotion, Cuttlefish), build with `MANTIS_DEVICE=1` too:
+
+```sh
+cd android && MANTIS_E2E=1 MANTIS_DEVICE=1 ./gradlew assembleRelease assembleAndroidTest -DtestBuildType=release
+```
+
+Without it the app's log says `agent off: <hardware> is not the Android Emulator`, and the runner reports
+`NOT_CONNECTED`. Any value other than `1`, `0`, empty or unset fails the build. As on an emulator, the agent stays off
+unless the app was launched with the runner's token (`app.launchArgs`).
 
 ## Physical iPhone
 
@@ -598,8 +624,9 @@ test("login", async () => {
   cancelled, so the next one starts clean. The agents turn Objective-C / Java exceptions into errors of the call;
   a C++ exception (Fabric) still crashes the app.
 - Detox 20 for the Detox layer; any Node test framework without it. Node 22+.
-- Android emulator (API 29+ for Modals: `WindowInspector`), iOS simulator, physical iPhone over USB (tested on
-  iOS 18.3, see [Physical iPhone](#physical-iphone)).
+- Android emulator (API 29+ for Modals: `WindowInspector`), physical Android device built with `MANTIS_DEVICE=1` (see
+  [Physical Android device](#physical-android-device)), iOS simulator, physical iPhone over USB (tested on iOS 18.3, see
+  [Physical iPhone](#physical-iphone)).
 
 ## License
 
