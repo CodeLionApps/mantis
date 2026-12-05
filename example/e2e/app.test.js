@@ -28,6 +28,14 @@ const tests = {
     await expect(element(by.text('Menu'))).toBeVisible();
     await expect(element(by.text('Szczegóły produktu'))).not.toBeVisible();
   },
+  // tap(point) is from the element's top-left: the checkbox at the row's start; tap() hits the link in its middle
+  tapPoint: async () => {
+    await element(by.text('Szczegóły')).tap();
+    await element(by.id('terms-row')).tap({ x: 10, y: 12 });
+    await expect(element(by.text('Zgoda: tak, regulamin: nie'))).toBeVisible();
+    await element(by.id('terms-row')).tap();
+    await expect(element(by.text('Zgoda: tak, regulamin: otwarty'))).toBeVisible();
+  },
   loading: async () => {
     await element(by.text('Ładowanie')).tap();
     await element(by.text('Załaduj')).tap();

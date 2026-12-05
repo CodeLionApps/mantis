@@ -164,10 +164,18 @@ function Scrolling({ onBack }: { onBack: () => void }) {
 }
 
 function Details({ onBack }: { onBack: () => void }) {
+  const [terms, setTerms] = useState(false);
+  const [opened, setOpened] = useState(false);
   return (
     <View style={styles.screen}>
       <Text style={styles.title}>Szczegóły produktu</Text>
       <Text style={styles.body}>Cena: 49 zł</Text>
+      {/* a consent row with a link across its middle: Detox tap(point) hits the box at its start, tap() the link */}
+      <View testID="terms-row" style={styles.switchRow}>
+        <Pressable testID="terms-box" accessibilityRole="checkbox" accessibilityState={{ checked: terms }} onPress={() => setTerms(t => !t)} style={styles.box} />
+        <Text style={[styles.body, styles.link]} onPress={() => setOpened(true)}>Regulamin</Text>
+      </View>
+      <Text style={styles.body}>Zgoda: {terms ? 'tak' : 'nie'}, regulamin: {opened ? 'otwarty' : 'nie'}</Text>
       <Button title="Wstecz" onPress={onBack} />
     </View>
   );
@@ -513,6 +521,8 @@ const styles = StyleSheet.create({
   tile: { width: 110, paddingVertical: 14, marginRight: 8, alignItems: 'center', backgroundColor: '#e5e7eb', borderRadius: 6 },
   shelf: { flexGrow: 0, marginBottom: 12 },
   switchRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
+  box: { width: 24, height: 24, borderWidth: 2, borderColor: '#111', borderRadius: 4 },
+  link: { flex: 1, textAlign: 'center', color: '#2563eb' },
   modalBackdrop: { flex: 1, backgroundColor: '#0006', justifyContent: 'center', padding: 24 },
   modal: { backgroundColor: '#fff', borderRadius: 8, padding: 24 },
   ghBox: { height: 120, backgroundColor: '#16a34a', borderRadius: 8, justifyContent: 'center', alignItems: 'center', marginBottom: 12 },
