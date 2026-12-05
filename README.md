@@ -13,7 +13,8 @@ Playwright-style API (`getByTestId`, `expect(...).toBeVisible()`, auto-wait).
   working while JS is busy.
 - **Runner** (`src/runner`, Node): a WebSocket server on `127.0.0.1` both agents dial into, plus locators
   with auto-wait. Tap and fill wait until the target is visible, enabled, stable for 2 frames, in the viewport
-  (scrolling it there if needed) and receives the touch at its centre (native hit-test).
+  (scrolling it there if needed) and receives the touch at its centre (native hit-test), or at
+  `tap({ position: { x, y } })` (dp from its top-left), which must lie inside it.
 - **Detox layer** (`src/detox`): replaces Detox's `element` / `by` / `waitFor` / `expect` globals with the runner.
   Detox still builds, installs and launches the app. Optional: the runner and the agents don't need Detox (see
   [Without Detox](#without-detox)).
@@ -156,19 +157,30 @@ await clearAppData({ permissions: { notifications: "YES" } }); // then device.la
 | Detox                                          | Mantis                                                                      |
 | ---------------------------------------------- | -------------------------------------------------------------------------- |
 | `element(by.id(x))`, `by.text`, `by.label`     | locator, limited to views shown natively (Detox doesn't see screens below) |
+| `by.text(re)`, `by.label(re)`                  | a RegExp matches the whole string, as in Detox; `by.id(re)` throws         |
 | `.atIndex(i)`, `.withAncestor(m)`              | `.nth(i)`, descendant of `m`                                               |
 | `tap()`                                        | `tap({ force: true })`: Detox taps disabled views too                      |
+| `tap(point)`, `tapAtPoint(point)`              | `tap({ force: true, position: point })`: dp from the element's top-left    |
 | `replaceText(t)`, `clearText()`, `typeText(t)` | through the IME (`typeText` appends, no per-key events)                    |
-| `scroll(px, dir)`, `scrollTo(edge)`            | a real drag on the scroll view; programmatic jump to the edge              |
+| `scroll(px, dir)`, `scrollTo(edge)`            | real drags on the scroll view (`px` in all); programmatic jump to the edge |
 | `getAttributes()`                              | `{ text, label, enabled, visible }`, `{ elements }` for several matches    |
 | `toBeVisible(pct = 75)`                        | `toBeInViewport({ ratio })`, measured natively with Detox's formula        |
-| `toExist()`, `toHaveText(t)`, `.not`           | `toBeAttached()`, `toHaveText(t)`                                          |
+| `toExist()`, `toHaveText(t \| re)`, `.not`     | `toBeAttached()`, `toHaveText(t)` (a RegExp matches the whole text)        |
 | `waitFor(e)....withTimeout(t)`                 | the same assertion, auto-waiting up to `t`                                 |
 | `waitFor(e)....whileElement(m).scroll(px, d)`  | check, scroll `m`, repeat (30 s budget)                                    |
 | `expect(e)....`                                | auto-waits up to `MANTIS_EXPECT_TIMEOUT`                                    |
 
-Not covered: `longPress`, `swipe`, `multiTap`, `tapAtPoint`, `pinch`, `by.type`, `by.traits`, `toHaveValue`,
-`toBeFocused`, `takeScreenshot`, Detox's `device.*` beyond `launchApp` (the rest still goes to Detox).
+An argument Mantis can't honour throws; none is silently ignored. `tap(point)` checks that point like the centre: it
+must lie inside the element, and the hit-test there must reach the element (or a view inside it), else the tap waits
+and fails `NOT_ACTIONABLE` with the reason (`point (x, y) outside the element`, `covered by ...`). An app built with an
+older Mantis can only tap the centre: `UNSUPPORTED` (rebuild it). `scroll`, `scrollTo` and `whileElement(m).scroll`
+throw on a start position (`startPositionX/Y` other than `NaN`): Mantis picks the start point itself (see below).
+
+Not covered (throw "not supported"): `longPress`, `longPressAndDrag`, `swipe`, `multiTap`, `scrollToIndex`,
+`tapBackspaceKey`, `tapReturnKey`, `pinch`, `adjustSliderToPosition`, `setColumnToValue`, `setDatePickerDate`,
+`performAccessibilityAction`, `takeScreenshot`, `toHaveValue`, `toHaveLabel`, `toHaveId`, `toHaveToggleValue`,
+`toHaveSliderPosition`, `toBeFocused`; not there at all: `by.type`, `by.traits`, `.and()`, `.withDescendant()`, Detox's
+`device.*` beyond `launchApp` (the rest still goes to Detox).
 
 `element` / `by` / `expect` / `waitFor` are replaced both as globals and on `require("detox")`, so files that import
 them (or a config with `exposeGlobals: false`) run on Mantis too.
@@ -177,7 +189,8 @@ Known differences from Detox:
 
 - Detox's `expect` checks once after the app is idle. Mantis has no idle signal, so it polls for a short grace.
   Helpers like `isVisible()` (try/catch around `expect`) cost that grace when the answer is "no".
-- `scroll()` ignores Detox's start point (Mantis drags through the scroll view's visible centre).
+- `scroll()` drags through the scroll view's visible centre (a start position throws). One drag moves at most ~80% of
+  the scroll view, so a larger `px` takes several, until the content moved `px` (within 8 dp) or reached the end.
 - `toExist` sees views React keeps mounted but RN flattened away natively; Detox doesn't.
 - iOS visibility doesn't render the window to find occlusion like Detox does; only clipping by ancestors and the
   screen counts.

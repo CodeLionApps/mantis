@@ -184,7 +184,11 @@ export declare class Locator {
   all(): Promise<QueryNode[]>;
   /** The one match (STRICT if several), the nth with nth(); undefined when none. */
   resolve(): Promise<QueryNode | undefined>;
-  tap(opts?: ActionOptions): Promise<void>;
+  /**
+   * position: tap there, from the element's top-left in dp (Playwright's position, Detox's tap(point)) instead of its
+   * centre; it must lie inside the element and reach it (hit-test), else the tap waits like any not actionable one.
+   */
+  tap(opts?: ActionOptions & { position?: { x: number; y: number } }): Promise<void>;
   fill(text: string, opts?: ActionOptions & { append?: boolean }): Promise<void>;
 }
 
@@ -329,7 +333,7 @@ export interface Assertions {
   toBeVisible(opts?: { timeout?: number }): Promise<void>;
   toBeHidden(opts?: { timeout?: number }): Promise<void>;
   toBeInViewport(opts?: { ratio?: number; timeout?: number }): Promise<void>;
-  toHaveText(text: string, opts?: { timeout?: number }): Promise<void>;
+  toHaveText(text: TextMatch, opts?: { timeout?: number }): Promise<void>;
   toHaveCount(count: number, opts?: { timeout?: number }): Promise<void>;
 }
 

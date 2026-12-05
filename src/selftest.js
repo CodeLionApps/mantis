@@ -165,6 +165,69 @@ function checkContract() {
   }
 }
 
+// The Detox layer honours each Detox argument or rejects it, never drops it. Its locators' taps are recorded here, not
+// run (the checks above cover Locator.tap); everything else rejected fails before it reaches the app.
+async function checkDetox() {
+  const worker = {};
+  require("./device").requireDetox = () => ({ worker });
+  global.device = { getPlatform: () => "android" };
+  global.beforeAll = global.afterAll = () => {};
+  require("./detox");
+  for (const g of ["device", "beforeAll", "afterAll", "by", "element", "expect", "waitFor"]) delete global[g];
+  const { by, element, expect: detoxExpect, waitFor } = worker;
+  const { Locator } = require("./runner");
+  const tap = Locator.prototype.tap;
+  const tapped = [];
+  Locator.prototype.tap = async (o) => void tapped.push(o);
+  await element(by.id("row")).tap({ x: 10, y: 12 });
+  await element(by.id("row")).tap();
+  await element(by.id("row")).tapAtPoint({ x: 1, y: 2 });
+  Locator.prototype.tap = tap;
+  assert.deepEqual(tapped, [{ force: true, position: { x: 10, y: 12 } }, { force: true }, { force: true, position: { x: 1, y: 2 } }]);
+
+  const list = element(by.id("list"));
+  // scroll(px): one drag moves at most ~80% of the scroll view, so drag until the content moved px (8 dp short is
+  // close enough) or stopped moving; an agent that doesn't say how far (by) drags once
+  const { App } = require("./runner");
+  const real = [Locator.prototype.resolve, App.prototype.inject, App.prototype.settle];
+  const drags = [];
+  let moves = [];
+  Locator.prototype.resolve = async () => ({ tag: 7 });
+  App.prototype.inject = async (method, params) => (drags.push(params.dy), { ok: true, ...moves.shift() });
+  App.prototype.settle = async () => {};
+  moves = [{ moved: true, by: 400 }, { moved: true, by: 395 }, { moved: true, by: 199 }];
+  await list.scroll(1000, "down");
+  assert.deepEqual(drags, [1000, 600, 205]);
+  drags.length = 0;
+  moves = [{ moved: true, by: -300 }, { moved: false, by: -0.4 }]; // at the top
+  await list.scroll(1000, "up");
+  assert.deepEqual(drags, [-1000, -700]);
+  drags.length = 0;
+  moves = [{ moved: true }];
+  await list.scroll(1000, "down");
+  assert.deepEqual(drags, [1000]);
+  [Locator.prototype.resolve, App.prototype.inject, App.prototype.settle] = real;
+  await assert.rejects(list.scroll(100, "down", 0.6, 0.2), /scroll: startPositionX\/Y are not supported/);
+  await assert.rejects(list.scroll(100, "sideways"), /direction must be one of up, down, left, right, got sideways/);
+  await assert.rejects(list.scrollTo("bottom", NaN, 0.85), /scrollTo: startPositionX\/Y are not supported/);
+  await assert.rejects(list.scrollTo("down"), /must be one of top, bottom, left, right/);
+  // before the first check, not only once it needs a scroll
+  await assert.rejects(
+    waitFor(element(by.id("x"))).toBeVisible().whileElement(by.id("list")).scroll(50, "down", NaN, 0.5),
+    /whileElement\(\.\.\.\)\.scroll: startPositionX/,
+  );
+  await assert.rejects(list.longPress({ x: 1, y: 1 }, 1500), /^Error: Mantis: longPress\(\) is not supported/);
+  await assert.rejects(list.swipe("up", "fast", 0.5), /swipe\(\) is not supported/);
+  await assert.rejects(list.multiTap(2), /multiTap\(\) is not supported/);
+  await assert.rejects(detoxExpect(list).toHaveValue("1"), /toHaveValue\(\) is not supported/);
+  await assert.rejects(detoxExpect(list).not.toBeFocused(), /toBeFocused\(\) is not supported/);
+  await assert.rejects(waitFor(list).toHaveId("x").withTimeout(100), /toHaveId\(\) is not supported/);
+  // Detox matches a RegExp against the whole string (the agent searches); a RegExp testID the agent can't match
+  assert.deepEqual(by.text(/L.k/).text, { regex: "^(?:L.k)$", flags: "" });
+  assert.deepEqual(by.label(/a|b/i).label, { regex: "^(?:a|b)$", flags: "i" });
+  assert.throws(() => by.id(/row/), /RegExp testID is not supported/);
+}
+
 // Cabled iPhone: the runner dials the agents through usbmuxd. A fake usbmuxd on a unix socket answers ListDevices and
 // Connect (checking the port's byte order) and hands each tunnel to a fake phone: Runner.attach -> Agent.hello.
 async function checkUsbmux() {
@@ -467,7 +530,7 @@ async function checkStuck() {
         }),
         ...(params.secret && (secretAsked = params.secret) && {}),
       }),
-      "Action.check": () => checks.get(params.tag)?.() ?? { ok: true, point: { x: params.tag, y: 0 } },
+      "Action.check": () => checks.get(params.tag)?.(params) ?? { ok: true, point: { x: params.tag, y: 0 } },
       "Input.scroll": () => (scrolled.push(params), onScroll(params), { ok: true, from: { x: 200, y: 400 }, to: { x: 200, y: 400 - (params.dy ?? 0) } }),
       "Input.typeText": () =>
         typeable-- > 0 ? (typed.push(params.text), { ok: true, focusedTag: params.tags?.[0] }) : { ok: false, reason: "focused: null" },
@@ -487,7 +550,7 @@ async function checkStuck() {
   };
   const connectNative = () => {
     const native = new NodeWS(`${URL}/?role=native`);
-    native.onopen = () => native.send(hello("native"));
+    native.onopen = () => native.send(hello("native", { features: ["auth", "position"] }));
     handshake(native);
     native.onmessage = nativeHandler(native);
     return native;
@@ -582,6 +645,9 @@ async function checkStuck() {
   await expect(id("cta")).not.toBeInViewport(DETOX_VISIBLE); // 0.5 < 0.75
   await expect(id("missing")).not.toBeAttached();
   await assert.rejects(expect(id("qty")).toHaveText("1", quick), /got "0"/);
+  await expect(id("qty")).toHaveText(/^\d$/g); // a search: a /g RegExp's lastIndex doesn't carry over
+  await expect(id("qty")).toHaveText(/^\d$/g);
+  await assert.rejects(expect(id("qty")).toHaveText(/1/, quick), /toHaveText\(\/1\/\).*got "0"/s);
   await assert.rejects(id("back").tap(quick), { code: "STRICT", message: /strict mode violation/ });
 
   await id("back").filter({ visible: true }).first().tap();
@@ -617,6 +683,21 @@ async function checkStuck() {
   setTimeout(() => (native = connectNative()), 100);
   await id("minus").tap({ force: true });
   assert.equal(taps.length, 10);
+
+  // position (Detox tap(point)): the native check takes that point instead of the centre, the tap goes where it says
+  let at;
+  checks.set(tagOf(minus), (p) => ((at = p.at), null));
+  await id("minus").tap({ force: true, position: { x: 3, y: 4 } });
+  assert.deepEqual(at, { x: 3, y: 4 });
+  await id("minus").tap({ force: true });
+  assert.equal(at, undefined);
+  checks.delete(tagOf(minus));
+  await assert.rejects(id("minus").tap({ force: true, position: { x: "3" } }), { code: "INVALID_ARGUMENT" });
+  const nativeFeatures = app.native.hello.features;
+  app.native.hello.features = ["auth"]; // an agent from before position: it would check and tap the centre
+  await assert.rejects(id("minus").tap({ force: true, position: { x: 3, y: 4 } }), { code: "UNSUPPORTED", message: /rebuild the app/ });
+  app.native.hello.features = nativeFeatures;
+  assert.equal(taps.length, 12);
 
   // a point in screen dp: settled, the touch JS saw attributed like a locator's tap; never under a system window or keyboard
   taps.length = 0;
@@ -1132,6 +1213,7 @@ async function checkStuck() {
   assert.doesNotMatch(traced, /hunter2/);
   await checkUsbmux();
   await checkStuck();
+  await checkDetox();
 
   let listener; // what the fresh agent dialed: a fake socket, the frames it sent
   const frames = [];

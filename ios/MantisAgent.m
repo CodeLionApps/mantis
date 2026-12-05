@@ -331,7 +331,7 @@ static id mantisToken(void) {
 - (NSDictionary *)hello {
   // v: src/runner PROTOCOL; token: proves to the runner that it launched this app (simulators share localhost)
   return @{@"method": @"Agent.hello",
-           @"params": @{@"role": @"native", @"platform": @"ios", @"v": @2, @"token": mantisToken(), @"features": @[@"alive"]}};
+           @"params": @{@"role": @"native", @"platform": @"ios", @"v": @2, @"token": mantisToken(), @"features": @[@"alive", @"position"]}};
 }
 
 // netQ
@@ -859,6 +859,14 @@ static void uncaptured(CALayer *l, NSUInteger w, NSMutableArray *out) {
       CGRect r2 = presentedRect(v);
       if (!sameRect(r1, r2)) return done(@{@"ok": @NO, @"reason": @"not stable", @"r1": R(r1), @"r2": R(r2)});
       CGPoint c = CGPointMake(CGRectGetMidX(r2), CGRectGetMidY(r2));
+      // at (Detox tap(point), Playwright position): that point from the view's top-left instead of its centre
+      NSDictionary *at = [p[@"at"] isKindOfClass:NSDictionary.class] ? p[@"at"] : nil;
+      if (at) {
+        c = CGPointMake(r2.origin.x + [at[@"x"] doubleValue], r2.origin.y + [at[@"y"] doubleValue]);
+        if (!CGRectContainsPoint(r2, c))
+          return done(@{@"ok": @NO, @"reason": [NSString stringWithFormat:@"point (%@, %@) outside the element (%.1f x %.1f)",
+                                                at[@"x"], at[@"y"], r2.size.width, r2.size.height]});
+      }
       if (!CGRectContainsPoint(viewport(v), c)) {
         UIScrollView *sv = nearestScroller(v);
         CGRect svVisible = sv ? CGRectIntersection(viewport(sv), presentedRect(sv)) : CGRectNull;
@@ -945,8 +953,10 @@ static void uncaptured(CALayer *l, NSUInteger w, NSMutableArray *out) {
           [self afterFrames:2 done:end do:^{
             CGPoint now = clampedOffset(sv, sv.contentOffset);
             BOOL moved = fabs(now.x - startOffset.x) >= 0.5 || fabs(now.y - startOffset.y) >= 0.5;
-            // from / to: the drag's start and end point, for the runner's touch event
-            end(@{@"ok": @YES, @"pt": @(amount), @"moved": @(moved), @"from": @{@"x": @(a.x), @"y": @(a.y)},
+            // from / to: the drag's start and end point, for the runner's touch event. by: how far the content moved
+            // along the axis (pt, the sign of dx / dy)
+            end(@{@"ok": @YES, @"pt": @(amount), @"moved": @(moved), @"by": @(horizontal ? now.x - startOffset.x : now.y - startOffset.y),
+                  @"from": @{@"x": @(a.x), @"y": @(a.y)},
                   @"to": @{@"x": @(b.x), @"y": @(b.y)}});
           }];
         }

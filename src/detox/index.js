@@ -2,8 +2,9 @@
 // unchanged with Mantis doing the actions and assertions. Add to Jest's setupFilesAfterEnv:
 // require.resolve("@codelionapps/mantis/detox"). Detox itself still installs and launches the app; device.launchApp and
 // device.reloadReactNative are wrapped to wait for the Mantis agents of the new process / JS context.
-// Covers: by.id/text/label, withAncestor, atIndex, tap, replaceText, typeText, clearText, scroll, scrollTo,
+// Covers: by.id/text/label, withAncestor, atIndex, tap (+ point), replaceText, typeText, clearText, scroll, scrollTo,
 // getAttributes, toBeVisible/toExist/toHaveText (+ .not), waitFor(...).withTimeout(). See README.md for the limits.
+// An argument or API Mantis can't honour throws; it is never silently ignored.
 const { performance } = require("node:perf_hooks");
 const { App, Locator, expect: mantisExpect } = require("../runner");
 const mantisDevice = require("../device");
@@ -39,11 +40,30 @@ const matcher = (selector) => ({
   ...selector,
   withAncestor: (ancestor) => matcher({ ...selector, within: ancestor }),
 });
+// Detox matches a RegExp against the whole string; Mantis's is a search
+const anchored = (v) => (v instanceof RegExp ? new RegExp(`^(?:${v.source})$`, v.flags) : v);
+const whole = (v) => (v instanceof RegExp ? { regex: anchored(v).source, flags: v.flags } : v);
 const by = {
-  id: (testId) => matcher({ testId }),
-  text: (text) => matcher({ text }),
-  label: (label) => matcher({ label }),
+  id: (testId) => {
+    if (testId instanceof RegExp) throw new Error(`Mantis: by.id(${testId}): a RegExp testID is not supported`);
+    return matcher({ testId });
+  },
+  text: (text) => matcher({ text: whole(text) }),
+  label: (label) => matcher({ label: whole(label) }),
 };
+
+const unsupported = (name) => async () => {
+  throw new Error(`Mantis: ${name}() is not supported (README: Detox API on Mantis)`);
+};
+
+// Detox's startPositionX/Y (NaN: its own choice). Mantis always picks the start point itself.
+const scrollArgs = (what, direction, directions, startX, startY) => {
+  if (!directions.includes(direction))
+    throw new Error(`Mantis: ${what}: direction must be one of ${directions.join(", ")}, got ${direction}`);
+  if ([startX, startY].some((v) => v !== undefined && !Number.isNaN(v)))
+    throw new Error(`Mantis: ${what}: startPositionX/Y are not supported (Mantis drags through the scroll view's visible centre); leave them out or pass NaN`);
+};
+const DIRECTIONS = ["up", "down", "left", "right"];
 
 class Element {
   constructor(selector, index = null) {
@@ -57,9 +77,15 @@ class Element {
     return new Element(this.selector, index);
   }
 
-  // Detox taps disabled views too (the tap just does nothing), so skip Mantis's enabled check
-  tap() {
-    return this.locator.tap({ force: true });
+  // Detox taps disabled views too (the tap just does nothing), so skip Mantis's enabled check.
+  // point: from the element's top-left (dp); it must lie inside the element and reach it, as the centre must.
+  tap(point) {
+    return this.locator.tap({ force: true, ...(point != null && { position: point }) });
+  }
+
+  // Detox's deprecated tap(point)
+  tapAtPoint(point) {
+    return this.tap(point);
   }
 
   replaceText(text) {
@@ -84,19 +110,29 @@ class Element {
     return n;
   }
 
-  // ponytail: start point ignored (Mantis drags through the scroll view's centre)
-  async scroll(offset, direction = "down") {
+  async scroll(offset, direction = "down", startX, startY) {
+    scrollArgs("scroll", direction, DIRECTIONS, startX, startY);
     const n = await this.scrollView();
-    const d = direction === "up" || direction === "left" ? -offset : offset;
-    const r = await app.inject("Input.scroll", {
-      tag: n.tag,
-      ...(direction === "left" || direction === "right" ? { dx: d } : { dy: d }),
-    });
-    if (!r.ok) throw new Error(`${this.locator}: scroll failed: ${r.reason}`);
-    await app.settle();
+    const sign = direction === "up" || direction === "left" ? -1 : 1;
+    // one drag moves at most ~80% of the scroll view: drag again until the content moved offset (give or take a
+    // touch slop, 8 dp), or can't move
+    let left = offset;
+    do {
+      const r = await app.inject("Input.scroll", {
+        tag: n.tag,
+        ...(direction === "left" || direction === "right" ? { dx: sign * left } : { dy: sign * left }),
+      });
+      if (!r.ok) throw new Error(`${this.locator}: scroll failed: ${r.reason}`);
+      await app.settle();
+      // by: how far the content moved (absent from an older agent: one drag, as before)
+      if (!r.moved || !(Math.abs(r.by) >= 1)) break;
+      left -= Math.abs(r.by);
+    } while (left >= 8);
   }
 
-  async scrollTo(edge) {
+  // a programmatic jump, no drag: no start point to honour
+  async scrollTo(edge, startX, startY) {
+    scrollArgs("scrollTo", edge, ["top", "bottom", "left", "right"], startX, startY);
     const n = await this.scrollView();
     const r = await app.native.call("Input.scrollToEdge", { tag: n.tag, edge });
     if (!r.ok) throw new Error(`${this.locator}: scrollTo failed: ${r.reason}`);
@@ -116,6 +152,12 @@ class Element {
     return attrs.length === 1 ? attrs[0] : { elements: attrs };
   }
 }
+for (const name of ["longPress", "longPressAndDrag", "multiTap", "swipe", "scrollToIndex", "tapBackspaceKey",
+  "tapReturnKey", "adjustSliderToPosition", "setColumnToValue", "setDatePickerDate", "performAccessibilityAction",
+  "pinch", "pinchWithAngle", "takeScreenshot"])
+  Element.prototype[name] = unsupported(name);
+const UNSUPPORTED_EXPECT = ["toHaveLabel", "toHaveId", "toHaveValue", "toHaveToggleValue", "toHaveSliderPosition",
+  "toBeFocused", "toBeNotFocused", "toBeNotVisible", "toNotExist"];
 
 const assertions = (el, negate, timeout) => {
   const e = () => {
@@ -129,7 +171,8 @@ const assertions = (el, negate, timeout) => {
     toBeVisible: (pct = 75) =>
       e().toBeInViewport({ ratio: pct / 100, timeout }),
     toExist: () => e().toBeAttached({ timeout }),
-    toHaveText: (text) => e().toHaveText(text, { timeout }),
+    toHaveText: (text) => e().toHaveText(anchored(text), { timeout }),
+    ...Object.fromEntries(UNSUPPORTED_EXPECT.map((name) => [name, unsupported(name)])),
   };
 };
 
@@ -141,7 +184,8 @@ const waitFor = (el, negate = false) => {
   const later = (call) => ({
     withTimeout: (timeout) => call(assertions(el, negate, timeout)),
     whileElement: (m) => ({
-      async scroll(px, direction = "down") {
+      async scroll(px, direction = "down", startX, startY) {
+        scrollArgs("whileElement(...).scroll", direction, DIRECTIONS, startX, startY);
         const deadline = performance.now() + WHILE_TIMEOUT;
         for (;;) {
           try {
@@ -161,6 +205,7 @@ const waitFor = (el, negate = false) => {
     toBeVisible: (pct) => later((a) => a.toBeVisible(pct)),
     toExist: () => later((a) => a.toExist()),
     toHaveText: (text) => later((a) => a.toHaveText(text)),
+    ...Object.fromEntries(UNSUPPORTED_EXPECT.map((name) => [name, () => later((a) => a[name]())])),
   };
 };
 

@@ -1139,11 +1139,15 @@ class Locator {
   // Playwright model: visible, enabled, stable (2 native frames), receives events (hit-test).
   // force: skip the enabled check only (tapping a disabled button on purpose, like Detox does).
   // focus (fill): a text input no tap can reach (iOS: alpha 0) is fine too; returns no point then.
+  // position: the point checked and tapped, from the element's top-left (dp), instead of its centre.
   async waitActionable({
     timeout = DEFAULT_TIMEOUT,
     force = false,
     focus = false,
+    position,
   } = {}) {
+    if (position !== undefined && (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)))
+      throw new MantisError("INVALID_ARGUMENT", `${this}: position must be { x, y } numbers, got ${JSON.stringify(position)}`);
     const deadline = performance.now() + timeout;
     let reason;
     while (performance.now() < deadline) {
@@ -1160,7 +1164,11 @@ class Locator {
         const c = await this.app.native.call("Action.check", {
           tag: n.tag,
           tags: n.tags,
+          ...(position && { at: { x: position.x, y: position.y } }),
         });
+        // after the call, not before: the agent that answered it is connected (its hello is there)
+        if (position && !this.app.native.hello?.features?.includes("position"))
+          throw new MantisError("UNSUPPORTED", `${this}: tap at a position: the app's native agent is older than this runner (it checks the centre): rebuild the app with this Mantis version`);
         if (c.ok) return { node: n, point: c.point, iter };
         if (focus && c.focusable) return { node: n, point: null, iter };
         reason = c.reason;
@@ -1315,8 +1323,9 @@ function expect(locator, negate = false) {
       ),
     toHaveText: (text, o) =>
       poll(
-        `toHaveText(${JSON.stringify(text)})`,
-        () => one((n) => ({ pass: n?.text?.trim() === text, got: n?.text })),
+        `toHaveText(${text instanceof RegExp ? text : JSON.stringify(text)})`,
+        // search, not test: a /g RegExp's lastIndex would carry over between polls
+        () => one((n) => ({ pass: text instanceof RegExp ? typeof n?.text === "string" && n.text.search(text) >= 0 : n?.text?.trim() === text, got: n?.text })),
         o,
       ),
     toHaveCount: (count, o) =>

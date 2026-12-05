@@ -171,7 +171,7 @@ object MantisAgent {
         // v: src/runner PROTOCOL
         webSocket.send(JSONObject().put("method", "Agent.hello")
           .put("params", JSONObject().put("role", "native").put("platform", "android").put("v", 2).put("nonce", nonce)
-            .put("features", JSONArray().put("auth").put("alive"))).toString())
+            .put("features", JSONArray().put("auth").put("alive").put("position"))).toString())
       }
       // OkHttp's reader thread: an exception here would restart the socket and fail every RPC in flight, so validate
       // the frame first; a frame without a numeric id has nothing to answer
@@ -633,8 +633,18 @@ object MantisAgent {
         onFrame(done) {
           val r2 = rectOf(v)
           if (!sameRect(r1, r2)) { done(JSONObject().put("ok", false).put("reason", "not stable").put("r1", r1).put("r2", r2)); return@onFrame }
-          val cx = (r2.getDouble("x") + r2.getDouble("width") / 2).toFloat()
-          val cy = (r2.getDouble("y") + r2.getDouble("height") / 2).toFloat()
+          // at (Detox tap(point), Playwright position): that point from the view's top-left instead of its centre
+          val at = p.optJSONObject("at")
+          val w = r2.getDouble("width")
+          val h = r2.getDouble("height")
+          val ax = at?.getDouble("x") ?: (w / 2)
+          val ay = at?.getDouble("y") ?: (h / 2)
+          if (at != null && (ax < 0 || ay < 0 || ax >= w || ay >= h)) {
+            done(JSONObject().put("ok", false).put("reason", "point ($ax, $ay) outside the element ($w x $h)"))
+            return@onFrame
+          }
+          val cx = (r2.getDouble("x") + ax).toFloat()
+          val cy = (r2.getDouble("y") + ay).toFloat()
           // viewport: centre must be on screen and not clipped by a scroll view; delta tells the runner where to scroll
           val vp = viewport(v)
           if (!vp.contains((cx * density).toInt(), (cy * density).toInt())) {
@@ -717,8 +727,10 @@ object MantisAgent {
               // 2 frames: lets the scroll events of the UP (momentum begin) reach the JS queue before the runner
               // queries again, so the "scroll view animating" check cannot miss them
               // moved: false = the drag happened but the content didn't move (at its end), the runner stops scrolling
-              // from / to: the drag's start and end point (dp), for the runner's touch event
+              // from / to: the drag's start and end point (dp), for the runner's touch event. by: how far the content
+              // moved along the axis (dp, the sign of dx / dy)
               onFrame(end) { onFrame(end) { end(JSONObject().put("ok", true).put("px", amount).put("moved", (sv.scrollX to sv.scrollY) != start)
+                .put("by", ((if (horizontal) sv.scrollX - start.first else sv.scrollY - start.second) / density).toDouble())
                 .put("from", JSONObject().put("x", x0 / density).put("y", y0 / density))
                 .put("to", JSONObject().put("x", x1 / density).put("y", y1 / density))) } }
               return@guard
