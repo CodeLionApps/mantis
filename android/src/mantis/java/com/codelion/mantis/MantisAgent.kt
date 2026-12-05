@@ -44,7 +44,7 @@ import android.widget.ScrollView
 import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.facebook.drawee.backends.pipeline.Fresco
+import com.facebook.imagepipeline.core.ImagePipelineFactory
 import com.facebook.imagepipeline.listener.ForwardingRequestListener
 import com.facebook.imagepipeline.listener.RequestListener
 import com.facebook.imagepipeline.request.ImageRequest
@@ -220,18 +220,28 @@ object MantisAgent {
    * pipeline: an app that initializes Fresco itself gets it replaced when FrescoModule initializes it once more.
    * Checked every 16 ms for 30 s from launch, then on each ping. ponytail: image libraries with a pipeline of their own
    * (Glide: expo-image, FastImage) aren't seen.
+   * Ready = ImagePipelineFactory initialized, not Fresco.hasBeenInitialized(): Fresco.initialize sets that first, then
+   * loads native code and only then creates the factory, on FrescoModule's thread; a check between the two threw
+   * "ImagePipelineFactory was not initialized!" on main and crashed the app. Anything else Fresco throws here is logged
+   * and tried again on the next check: the agent must never crash the app it tests.
    */
   private val images = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
   private var hooked: RequestListener? = null // the pipeline's listener last seen (ImageLoads added, if it could be)
+  private var hookError: String? = null // last one logged, so a retry every 16 ms doesn't flood logcat
   private fun hookImages(tries: Int = 30000 / 16) {
     if (tries > 0) main.postDelayed({ hookImages(tries - 1) }, 16)
-    if (!Fresco.hasBeenInitialized()) return
-    // the pipeline's own listener, forwarding to those of its config (getCombinedRequestListener(null) returns it)
-    val pipeline = Fresco.getImagePipeline().getCombinedRequestListener(null)
-    if (pipeline === hooked) return
-    // not a ForwardingRequestListener (another Fresco): nothing to add to; a new pipeline is tried again
-    hooked = pipeline
-    (pipeline as? ForwardingRequestListener)?.addRequestListener(ImageLoads)
+    try {
+      if (!ImagePipelineFactory.hasBeenInitialized()) return
+      // the pipeline's own listener, forwarding to those of its config (getCombinedRequestListener(null) returns it)
+      val pipeline = ImagePipelineFactory.getInstance().imagePipeline.getCombinedRequestListener(null)
+      if (pipeline === hooked) return
+      // not a ForwardingRequestListener (another Fresco): nothing to add to; a new pipeline is tried again
+      hooked = pipeline
+      (pipeline as? ForwardingRequestListener)?.addRequestListener(ImageLoads)
+    } catch (e: Throwable) {
+      if (e.toString() != hookError) Log.w("Mantis", "image loads not tracked yet: $e")
+      hookError = e.toString()
+    }
   }
 
   // The Java interface, not Kotlin's BaseRequestListener: its non-null callerContext would throw on RN's (null), and
