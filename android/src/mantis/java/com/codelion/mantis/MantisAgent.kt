@@ -77,6 +77,7 @@ import javax.net.SocketFactory
  * mantisToken). The token never travels: any app on the device can listen on 9123, so the runner first proves it knows
  * it (Runner.auth), and only then does the agent prove it too (Agent.auth; every Mantis app on the device dials the same
  * port, the runner accepts only its own launch) and serve calls.
+ * Off on a physical device unless built with MANTIS_DEVICE=1 (see build.gradle).
  * Own socket, independent of the JS thread, so measuring / hit-testing / input work while JS is busy.
  * All view work on the main thread. Agent.alive is answered on the socket's own thread: how long the main thread hasn't
  * run (a crash dialog, an ANR, a deadlock), which the runner can't learn from an RPC that main never runs. Coordinates exchanged with the runner are dp (= JS units).
@@ -104,7 +105,7 @@ object MantisAgent {
   private var started = 0 // activities of the app started (visible), resumed or not
   private var ws: WebSocket? = null
 
-  /** The runner's token (launch arg mantisToken): null until the first activity is created, "" if it had none. */
+  /** The runner's token (launch arg mantisToken): null until the first activity is created, "" if it had none or the agent is off. */
   @Volatile var token: String? = null
     private set
 
@@ -125,8 +126,20 @@ object MantisAgent {
   fun nonce(): String = hex(ByteArray(16).also { random.nextBytes(it) })
   private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
+  /**
+   * The Android Emulator, by its virtual board (ro.hardware: ranchu; goldfish before emulator 2.0). A physical device
+   * (or another emulator: Genymotion, Cuttlefish) needs MANTIS_DEVICE=1 at build time: an E2E build installed on a phone
+   * by mistake stays inert.
+   */
+  private val allowed get() = BuildConfig.MANTIS_DEVICE || Build.HARDWARE == "ranchu" || Build.HARDWARE == "goldfish"
+
   @JvmStatic
   fun install(application: Application) {
+    if (!allowed) {
+      token = "" // the JS agent reads it (Mantis.token): no token, no dialing
+      Log.w("Mantis", "agent off: ${Build.HARDWARE} is not the Android Emulator and the build has no MANTIS_DEVICE=1")
+      return
+    }
     app = application
     // the JS agent's socket is RN's WebSocket: same fix. Installed before Application.onCreate (MantisInitProvider), so
     // an app that sets its own custom builder replaces this one and only loses TCP_NODELAY. ponytail: RN has no getter

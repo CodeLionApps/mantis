@@ -6,6 +6,12 @@ if (mantisEnv != null && !(mantisEnv in ["", "0", "1"])) {
     throw new GradleException("MANTIS_E2E must be 1 (agent) or 0/unset (no agent), got '${mantisEnv}'")
 }
 def mantisE2E = mantisEnv == "1"
+// The agent runs only on the Android Emulator unless MANTIS_DEVICE=1 allows physical devices too (MantisAgent.allowed),
+// like iOS's MANTIS_DEVICE=YES: an E2E build on a phone by mistake stays inert.
+def deviceEnv = System.getenv("MANTIS_DEVICE")
+if (deviceEnv != null && !(deviceEnv in ["", "0", "1"])) {
+    throw new GradleException("MANTIS_DEVICE must be 1 (physical devices too) or 0/unset (emulator only), got '${deviceEnv}'")
+}
 
 // An app bundle (.aab) is what goes to Play: refuse to build one with the agent in it, e.g. when MANTIS_E2E=1 leaked
 // into a release job. ponytail: a release .apk uploaded by hand is not caught here; scripts/check-release.sh is.
@@ -30,6 +36,10 @@ android {
     compileSdkVersion ext("compileSdkVersion", 35)
     defaultConfig {
         minSdkVersion ext("minSdkVersion", 24)
+        if (mantisE2E) buildConfigField "boolean", "MANTIS_DEVICE", (deviceEnv == "1").toString()
+    }
+    buildFeatures {
+        buildConfig = mantisE2E
     }
     sourceSets {
         main {
