@@ -7,7 +7,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.uimanager.ViewManager
 
-/** MANTIS_E2E=1 build: the module the JS agent reads the runner's token through. The agent starts from MantisInitProvider. */
+/** MANTIS_E2E=1 build: the module the JS agent reads the runner's token and proves it through. The agent starts from MantisInitProvider. */
 class MantisPackage : ReactPackage {
   override fun createNativeModules(context: ReactApplicationContext): List<NativeModule> = listOf(MantisModule(context))
   override fun createViewManagers(context: ReactApplicationContext): List<ViewManager<*, *>> = emptyList()
@@ -21,4 +21,11 @@ class MantisModule(context: ReactApplicationContext) : ReactContextBaseJavaModul
   /** MantisAgent.token: null until the first activity is created, "" when it was launched without one. */
   @ReactMethod(isBlockingSynchronousMethod = true)
   fun token(): String? = MantisAgent.token
+
+  /** The JS agent's side of the handshake (MantisAgent.sign): JS has no HMAC nor a secure random. */
+  @ReactMethod(isBlockingSynchronousMethod = true)
+  fun nonce(): String = MantisAgent.nonce()
+
+  @ReactMethod(isBlockingSynchronousMethod = true)
+  fun sign(label: String, nonce: String): String = MantisAgent.sign(label, nonce)
 }

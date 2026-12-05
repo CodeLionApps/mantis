@@ -1,6 +1,7 @@
 // Device-free check of the Mantis runner + JS agent query engine: the real agent.js runs on a fake React fiber
 // tree, a fake native agent answers measuring/input calls. usage: npm test
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const Module = require("node:module");
 const net = require("node:net");
@@ -34,7 +35,14 @@ Module._load = function (request, ...rest) {
 
 let runnerToken; // the selftest runner's; fake agents echo it
 let tokenAsked = 0;
-let nativeMantis = { token: () => (tokenAsked++ ? runnerToken : null) }; // the Mantis native module, if any
+// src/runner's sign: the Android handshake's proof of the token
+const sign = (token, label, nonce) => crypto.createHmac("sha256", token).update(`${label}:${nonce}`).digest("hex");
+// the Mantis native module, if any
+let nativeMantis = {
+  token: () => (tokenAsked++ ? runnerToken : null),
+  nonce: () => crypto.randomBytes(16).toString("hex"),
+  sign: (label, nonce) => sign(runnerToken, label, nonce),
+};
 const backHandler = { addEventListener() {}, removeEventListener() {} }; // RN 0.76: removeEventListener a no-op too
 let keyboard = null; // the fake native agent's keyboard rect
 let alert = null; // the fake native agent's alert of the app (focused false, app active): its Input.back result
@@ -111,7 +119,17 @@ const NodeWS = global.WebSocket; // the JS agent's gets replaced below
 const hello = (role, extra = {}) =>
   JSON.stringify({
     method: "Agent.hello",
-    params: { role, platform: "android", v: PROTOCOL, token: runnerToken, features: ["token"], ...extra },
+    params: { role, platform: "android", v: PROTOCOL, nonce: "n", features: ["auth"], ...extra },
+  });
+// A fake Android agent's side of the handshake (its hello's nonce "n"): it checks the runner's proof against the token
+// of its launch and closes as the agents do on a wrong one, else proves the token over the runner's nonce. token null:
+// an agent that skips the check and sends a forged proof.
+const handshake = (ws, token = runnerToken) =>
+  ws.addEventListener("message", (e) => {
+    const { method, params } = JSON.parse(e.data);
+    if (method !== "Runner.auth") return;
+    if (token && params.proof !== sign(token, "runner", "n")) return ws.close(4001, "wrong token");
+    ws.send(JSON.stringify({ method: "Agent.auth", params: { proof: token ? sign(token, "agent", params.nonce) : "forged" } }));
   });
 const closed = (ws) => new Promise((r) => (ws.onclose = r));
 
@@ -273,12 +291,16 @@ async function checkStuck() {
   const queued = [];
   const agent = (role, features, answer) => {
     const ws = new NodeWS(url(role));
-    ws.onopen = () => ws.send(hello(role, { token: app.token, features, ctx: "c" }));
-    ws.onmessage = (e) => answer(JSON.parse(e.data), (id, result) => ws.send(JSON.stringify({ id, result })));
+    ws.onopen = () => ws.send(hello(role, { features, ctx: "c" }));
+    handshake(ws, app.token);
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.id != null) answer(msg, (id, result) => ws.send(JSON.stringify({ id, result })));
+    };
     return ws;
   };
   const native = () =>
-    agent("native", ["token", "alive"], ({ id, method }, reply) => {
+    agent("native", ["auth", "alive"], ({ id, method }, reply) => {
       if (method === "Agent.alive") {
         if (silentApp) return;
         if (!mainStuck) beat = performance.now();
@@ -288,7 +310,7 @@ async function checkStuck() {
       if (!mainStuck) reply(id, method === "Agent.ping" ? { draws: 0, idleMs: 1000 } : { ratios: [] });
     });
   let nativeWs = native();
-  const js = agent("js", ["driver", "token"], (msg, reply) => {
+  const js = agent("js", ["driver", "auth"], (msg, reply) => {
     const answer = () => reply(msg.id, msg.method === "Agent.ping" ? { commitId: 1, idleMs: 1000 } : { nodes: [] });
     if (jsStuck) queued.push(answer);
     else answer();
@@ -317,7 +339,7 @@ async function checkStuck() {
   await assert.rejects(app.mark(), (e) => isMain("TIMEOUT")(e) && /^mark: the app's main thread is stuck/.test(e.message));
   // an agent without Agent.alive (older Mantis): never stuck
   const features = app.native.hello.features;
-  app.native.hello.features = ["token"];
+  app.native.hello.features = ["auth"];
   assert.equal(await app.native.probe(), null);
   app.native.hello.features = features;
   // iOS: the JS agent's socket runs on the main queue, so a JS call reports main
@@ -417,6 +439,7 @@ async function checkStuck() {
   // fake native agent
   const nativeHandler = (native) => (e) => {
     const { id, method, params } = JSON.parse(e.data);
+    if (id == null) return; // Runner.auth: handshake()
     if (method === "Agent.ping" && !screen)
       return native.send(JSON.stringify({ id, error: { message: "MantisAgent: unknown method Agent.ping" } }));
     const result = {
@@ -465,6 +488,7 @@ async function checkStuck() {
   const connectNative = () => {
     const native = new NodeWS(`${URL}/?role=native`);
     native.onopen = () => native.send(hello("native"));
+    handshake(native);
     native.onmessage = nativeHandler(native);
     return native;
   };
@@ -492,28 +516,33 @@ async function checkStuck() {
   await Promise.all([app.js.ready(), app.native.ready()]);
   assert.equal(tokenAsked, 2);
 
-  // Android: every Mantis app on a device dials the same port. One without this runner's token (built with an older
-  // Mantis, launched without app.launchArgs, or by another runner) is refused and doesn't replace the connected agent.
+  // Android: every Mantis app on a device dials the same port. One that can't prove this runner's token (built with an
+  // older Mantis, launched by another runner, or forging the proof) is refused and doesn't replace the connected agent.
   // Nothing in a hello may throw before it is accepted (that would kill the test process).
   const peer = app.native.ws;
-  const foreignHello = async (extra) => {
+  const foreignHello = async (extra, token) => {
     const foreign = new NodeWS(`${URL}/?role=native`);
     foreign.onopen = () => foreign.send(typeof extra === "string" ? extra : hello("native", extra));
+    if (token !== undefined) handshake(foreign, token);
     await Promise.race([closed(foreign), new Promise((r) => setTimeout(r, 1000)).then(() => assert.fail(`accepted: ${JSON.stringify(extra)}`))]);
+    // the runner sees the agent's close a moment later
+    for (let i = 0; i < 50 && !app.native.refused.size; i++) await new Promise((r) => setTimeout(r, 10));
   };
-  for (const [extra, why] of [
-    [{ token: undefined, features: undefined }, /^no token: an app built with an older Mantis/],
-    [{ token: undefined, features: {} }, /^no token: an app built with an older Mantis/],
-    [{ token: undefined, features: 5 }, /^no token: an app built with an older Mantis/],
-    [{ token: null }, /^no token: launch with the runner's launchArgs/],
-    [{ token: "another runner's" }, /^wrong token/],
+  for (const [extra, why, token] of [
+    [{ features: undefined }, /^no token: an app built with an older Mantis/],
+    [{ features: {} }, /^no token: an app built with an older Mantis/],
+    [{ features: 5 }, /^no token: an app built with an older Mantis/],
+    [{ features: ["token"], nonce: undefined, token: runnerToken }, /^no token: an app built with an older Mantis/], // #25's
+    [{ nonce: 5 }, /^no token: an app built with an older Mantis/],
+    [{}, /^wrong token/, "another runner's"], // the agent refuses the runner's proof
+    [{}, /^wrong token/, null], // the runner refuses the agent's
     [{ role: { toString: 1 } }, /^role {"toString":1}/],
     [{ role: "ż".repeat(200) }, /^role żżż/], // a close reason over 123 bytes throws
     [{ error: { toString: 1 } }, /^{"toString":1}$/],
     ['{"method":"Agent.hello","params":5}', /^role undefined/],
   ]) {
     app.native.refused.clear();
-    await foreignHello(extra);
+    await foreignHello(extra, token);
     assert.match(refused(app.native), why);
   }
   assert(app.native.connected && app.native.ws === peer);
@@ -521,22 +550,23 @@ async function checkStuck() {
   // what "not connected" reports: the distinct reasons refused since the last launch, none from before it
   const solo = new App(9197);
   await solo.start();
-  const soloHello = async (extra) => {
+  const soloHello = async (extra, token = solo.token) => {
     const ws = new NodeWS("ws://127.0.0.1:9197/?role=native");
-    ws.onopen = () => ws.send(hello("native", { token: solo.token, ...extra }));
+    ws.onopen = () => ws.send(hello("native", extra));
+    handshake(ws, token);
     await closed(ws);
   };
   await soloHello({ v: 0 });
-  await soloHello({ token: "another runner's" });
-  await soloHello({ token: "another runner's" });
+  await soloHello({}, "another runner's");
+  await soloHello({}, "another runner's");
   await assert.rejects(solo.native.ready(50), {
     code: "NOT_CONNECTED",
     message: /hellos refused since the last launch.*: protocol v0, runner v\d+: rebuild [^|]* \| wrong token: [^|]*\)$/,
   });
   await assert.rejects(solo.relaunch(() => {}, { timeout: 50 }), (e) =>
     e.code === "NOT_CONNECTED" && !/refused|protocol v0|wrong token/.test(e.message));
-  await assert.rejects(solo.relaunch(() => soloHello({ token: null }), { timeout: 50 }), (e) =>
-    e.code === "NOT_CONNECTED" && /refused since the last launch.*: no token: launch with/.test(e.message) && !/v0/.test(e.message));
+  await assert.rejects(solo.relaunch(() => soloHello({ features: undefined }), { timeout: 50 }), (e) =>
+    e.code === "NOT_CONNECTED" && /refused since the last launch.*: no token: an app built with an older/.test(e.message) && !/v0/.test(e.message));
   await solo.close();
 
   const id = (t) => app.getByTestId(t);
@@ -1103,31 +1133,66 @@ async function checkStuck() {
   await checkUsbmux();
   await checkStuck();
 
-  // Android launch args (read once per JS context): a fresh agent's hello, given the Mantis native module
+  let listener; // what the fresh agent dialed: a fake socket, the frames it sent
+  const frames = [];
+  // Android launch args (read once per JS context): a fresh agent's hello, given the Mantis native module; null: it
+  // didn't dial
   const freshHello = async (module) => {
     nativeMantis = module;
-    let sent;
+    let sent = null;
     global.WebSocket = class {
       readyState = 1;
       constructor() {
         setImmediate(() => this.onopen());
+        listener = this;
       }
       send(m) {
-        sent = JSON.parse(m).params;
+        sent ??= JSON.parse(m).params;
+        frames.push(JSON.parse(m));
+      }
+      close(code) {
+        this.closedWith = code;
       }
     };
     delete require.cache[require.resolve("./agent")];
     require("./agent");
-    while (!sent) await new Promise((r) => setImmediate(r));
+    for (let i = 0; i < 20 && !sent; i++) await new Promise((r) => setImmediate(r));
     return sent;
   };
-  // no module (not an E2E build, TurboModule interop off): said in hello, not a misleading "no token"
-  assert.match((await freshHello(undefined)).error, /no Mantis native module/);
-  // launched without a token: null, which the runner refuses as "launch with the runner's launchArgs"
-  const none = await freshHello({ token: () => "" });
-  assert.equal(none.token, null);
-  assert.equal(none.error, null);
-  assert.deepEqual(none.features, ["driver", "token"]);
+  // no module (not an E2E build, TurboModule interop off), or launched without a token (by hand; the native agent off
+  // on a physical device): it dials nothing, whatever listens on the port would get it. The missing module is logged.
+  const warn = console.warn;
+  const warned = [];
+  console.warn = (m) => warned.push(m);
+  assert.equal(await freshHello(undefined), null);
+  assert.match(warned.join(), /no Mantis native module/);
+  console.warn = warn;
+  assert.equal(await freshHello({ token: () => "" }), null);
+  // with one: the token stays home, the hello carries the agent's nonce
+  const sent = await freshHello({ token: () => "t", nonce: () => "js-nonce", sign: () => assert.fail("signed before the runner proved") });
+  assert.equal(sent.token, undefined);
+  assert.equal(sent.nonce, "js-nonce");
+  assert.deepEqual(sent.features, ["driver", "auth"]);
+  // whatever listens gets nothing served until it proves the token over that nonce: a call, a forged proof are dropped
+  const token = "t";
+  const agentModule = { token: () => token, nonce: () => "js-nonce", sign: (label, n) => sign(token, label, n) };
+  const dialed = async () => {
+    await freshHello(agentModule);
+    frames.length = 0;
+    return (msg) => listener.onmessage({ data: JSON.stringify(msg) });
+  };
+  for (const first of [{ id: 1, method: "Agent.ping" }, { method: "Runner.auth", params: { nonce: "r", proof: sign("other", "runner", "js-nonce") } }]) {
+    await (await dialed())(first);
+    assert.equal(listener.closedWith, 4001);
+    assert.deepEqual(frames, []);
+  }
+  // this runner's proof: the agent proves the token back, over the runner's nonce, and serves calls
+  const toAgent = await dialed();
+  await toAgent({ method: "Runner.auth", params: { nonce: "r", proof: sign(token, "runner", "js-nonce") } });
+  assert.deepEqual(frames.shift(), { method: "Agent.auth", params: { proof: sign(token, "agent", "r") } });
+  await toAgent({ id: 2, method: "Agent.ping" });
+  assert.equal(frames.shift().id, 2);
+  assert.equal(listener.closedWith, undefined);
   console.log("mantis selftest: ok");
   native.close();
   await app.close();
