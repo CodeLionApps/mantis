@@ -16,7 +16,9 @@ const EXPECT_TIMEOUT = Number(process.env.MANTIS_EXPECT_TIMEOUT) || 1000;
 // the worker, not the globals: works with exposeGlobals: false, and require("detox") reads element/expect/... off it
 const { worker } = mantisDevice.requireDetox("detox/internals");
 const device = mantisDevice.detoxDevice("the Detox device");
-const app = new App(undefined, device.getPlatform());
+// iOS: a free host port, like Android's, unless MANTIS_PORT is set. Every launch here passes it (launch arg mantisPort),
+// and simulators share the Mac's localhost, so a fixed 9123 collides with anything else on the host holding it.
+const app = new App(device.getPlatform() === "ios" && !process.env.MANTIS_PORT ? 0 : undefined, device.getPlatform());
 beforeAll(async () => {
   await app.start();
   mantisDevice.reversePort(app.port);

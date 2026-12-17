@@ -120,7 +120,7 @@ Defence in depth (recommended):
 | `MANTIS_E2E=1`           |                | build time: compile in / bundle the agents                                             |
 | `MANTIS_DEVICE=YES`      | `NO`           | iOS build setting of the mantis pod target, per configuration: allow device builds (Podfile, see [Physical iPhone](#physical-iphone)) |
 | `MANTIS_DEVICE=1`        |                | Android, build time (with `MANTIS_E2E=1`): the agent runs on physical devices too, not only on the Android Emulator ([Physical Android device](#physical-android-device)) |
-| `MANTIS_PORT`            | 9123 (iOS), free port (Android) | first Jest worker's host port; worker N uses `MANTIS_PORT + N - 1` (iOS: launch arg `mantisPort`; Android: `adb reverse`) |
+| `MANTIS_PORT`            | free port (Detox layer), 9123 (iOS, Playwright-style API) | first Jest worker's host port; worker N uses `MANTIS_PORT + N - 1` (iOS: launch arg `mantisPort`; Android: `adb reverse`) |
 | `MANTIS_APP_ID`          | from Detox     | package / bundle id; default: Detox app `bundleId`, else read from `binaryPath`        |
 | `MANTIS_EXPECT_TIMEOUT`  | 1000           | grace (ms) for Detox's one-shot `expect`, see below                                     |
 | `MANTIS_NO_IDLE=1`       |                | start the app with `am start` / `simctl launch` instead of Detox (no "wait for idle")  |
@@ -480,6 +480,8 @@ reported as `thread: "JS"` (main holds the JS agent's socket there, so the cause
 The runner listens on `127.0.0.1` only. Android agents dial 9123 on the device, and `adb reverse` maps it to the
 runner's host port: a free one the OS picks, unless you pass a port or set `MANTIS_PORT` (read `app.port` after
 `start()`). So a Mantis app on another device on the same host, with its own `adb reverse`, can't reach this runner.
+The Detox layer takes a free port on iOS too (it passes it as launch arg `mantisPort`), so another process holding 9123
+on the Mac doesn't fail the run with `EADDRINUSE`.
 Agents say hello with the
 protocol version; an app built with another Mantis version is refused with an error that says so. Only an app launched
 with the runner's token (launch arg `mantisToken`, which the Detox layer adds; `app.launchArgs` for the Playwright-style

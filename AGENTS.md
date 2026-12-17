@@ -27,8 +27,8 @@ commits, PRs or issues.
 - Device, from `example/`: `npm run e2e:build:android` (or `:ios`), then `npm run e2e:android` (or `:ios`) for the
   Detox layer, and `node --test --test-concurrency=1 e2e/*.mantis.js` for the runner API.
 - The device side is fixed: Android agents dial 9123 on the device (a free host port behind `adb reverse`), iOS
-  simulators the host's 9123, a cabled iPhone listens on 9123. So one Mantis app per device, and per host for iOS
-  simulators. Stop any other Mantis build on the target before running the example, and run the `*.mantis.js` files
+  simulators the host's 9123 (a free one under the Detox layer), a cabled iPhone listens on 9123. So one Mantis app
+  per device, and per host for iOS simulators. Stop any other Mantis build on the target before running the example, and run the `*.mantis.js` files
   one at a time.
 - Opt-in, because they change device state beyond the app: `SYSTEM_PROMPT=1` runs `e2e/windows.mantis.js`'s permission
   prompt test on an iOS simulator (it restarts SpringBoard to take the prompt away). Run it for changes to `state` /
