@@ -175,12 +175,19 @@ async function launchApp({ delete: reinstall = false, launchArgs = {}, permissio
       return;
     }
     if (permissions) setIosPermissions(t, id, permissions);
-    run("xcrun", "simctl", "launch", "--terminate-running-process", t.deviceId, id, ...args);
+    // terminate apart from launch: `launch --terminate-running-process` fails the whole launch when the terminate
+    // request does ("SpringBoard probably crashed", code 64), though the app is usually gone then anyway
+    tryRun("xcrun", "simctl", "terminate", t.deviceId, id);
+    run("xcrun", "simctl", "launch", t.deviceId, id, ...args);
     return;
   }
   // ponytail: Android permissions come from `pm install -g` (Detox's install) or clearAppData
   adb(t, "shell", "am", "force-stop", id);
-  const activity = adb(t, "shell", "cmd", "package", "resolve-activity", "--brief", id).trim().split("\n").pop();
+  const resolved = adb(t, "shell", "cmd", "package", "resolve-activity", "--brief", id).trim();
+  const activity = resolved.split("\n").pop();
+  // a device still booting answers "No activity found" (exit 0): don't pass that to `am start` as a component
+  if (!activity.includes("/"))
+    throw new Error(`Mantis launchApp: no launcher activity for ${id} (package manager not ready?): ${JSON.stringify(resolved)}`);
   const extras = Object.entries(launchArgs).flatMap(([k, v]) => ["--es", shq(k), shq(str(v))]);
   adb(t, "shell", "am", "start", "-W", "-n", shq(activity), ...extras);
 }
